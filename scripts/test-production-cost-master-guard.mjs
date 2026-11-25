@@ -194,7 +194,7 @@ check("the Stock Override audit event carries the reason", audit("r-short", "Sto
 
 section("7. Duplicate execution and tenant isolation");
 const again = await rejects(completeProductionRun(db, CO, "r-short", { actual_qty: 10, stock_override: true, stock_override_reason: "again", completed_by: "QA" }));
-check("a completed run cannot be completed twice", /Cannot complete from status Completed/.test(again?.message || ""));
+check("a completed run cannot be completed twice", /already completed; its recorded output cannot be overwritten/.test(again?.message || "") && again?.status === 409, again?.message);
 check("…and no second receipt was posted", rows("vyron_cost_stock_ledger").filter((l) => l.stock_item_id === "si-fg-p-plain" && l.quantity_in > 0).length === 1);
 const foreign = await rejects(completeProductionRun(db, CO, "r-foreign", { actual_qty: 1, completed_by: "QA" }));
 check("company A cannot complete company B's run", /not found/i.test(foreign?.message || ""));

@@ -1,5 +1,6 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { checkProductionMinimums, describeMinimumBlock } from "@/lib/vyron-production-minimums";
+import { ACTUAL_OUTPUT_RECORDED_EVENT } from "@/lib/vyron-production-actuals";
 import { calcLineCost, type BomHeader, type BomLine } from "@/lib/vyron-cost-bom-data";
 import { VYRON_DEFAULT_TENANT_ID } from "@/lib/vyron-documents";
 import {
@@ -28,7 +29,8 @@ export class ManufactureReversalBlockedError extends Error {
   }
 }
 
-export const PRODUCTION_STATUSES = ["Planned", "Approved", "In Production", "Completed", "Cancelled", "Reversed"] as const;
+// "Completing" is transient: one completion request holds the run while it posts stock (see completeProductionRun).
+export const PRODUCTION_STATUSES = ["Planned", "Approved", "In Production", "Completing", "Completed", "Cancelled", "Reversed"] as const;
 export type ProductionStatus = (typeof PRODUCTION_STATUSES)[number];
 
 export const WASTE_REASONS = ["Production Error", "Damage", "Spoilage", "Shrinkage", "Other"] as const;
@@ -846,8 +848,93 @@ export async function transitionProductionRun(
   return getProductionRun(supabase, runId, companyId);
 }
 
+/**
+ * Completion refusals carry an HTTP status so the route can answer 400 / 409
+ * instead of a generic 500.
+ */
+export class ProductionCompletionError extends Error {
+  status: number;
+  constructor(message: string, status = 400) {
+    super(message);
+    this.name = "ProductionCompletionError";
+    this.status = status;
+  }
+}
+
+/**
+ * Units in which output is counted in whole pieces. Deliberately narrow:
+ * production history records fractional output on BOMs whose yield unit is
+ * "unit" (e.g. 516.6), so "unit" is not treated as a whole-number count.
+ */
+const DISCRETE_OUTPUT_UNIT = /^(each|ea|pc|pcs|piece|pieces)$/i;
+
+/** Audit event that marks an actual output figure as entered by staff at completion. */
+export { ACTUAL_OUTPUT_RECORDED_EVENT };
+
+/** The run's run-level status while one completion request holds it. */
+export const COMPLETING_STATUS = "Completing";
+
+/**
+ * Parse a production quantity typed by staff. Blank is never read as zero:
+ * a required quantity left blank is refused, while an explicit 0 is accepted
+ * (a run that produced nothing is a legitimate result).
+ */
+export function parseProductionQuantity(
+  raw: unknown,
+  label: string,
+  options: { required: boolean; unit?: string | null }
+): number | null {
+  if (raw === undefined || raw === null || (typeof raw === "string" && raw.trim() === "")) {
+    if (options.required) throw new ProductionCompletionError(`Enter the ${label}. It is not taken from the planned quantity.`);
+    return null;
+  }
+  if (typeof raw !== "number" && typeof raw !== "string") {
+    throw new ProductionCompletionError(`The ${label} must be a number.`);
+  }
+  const value = typeof raw === "number" ? raw : Number(raw.trim().replace(/\s/g, ""));
+  if (!Number.isFinite(value)) throw new ProductionCompletionError(`The ${label} must be a number.`);
+  if (value < 0) throw new ProductionCompletionError(`The ${label} cannot be negative.`);
+  if (value > 1_000_000_000) throw new ProductionCompletionError(`The ${label} is too large.`);
+  if (Math.abs(value * 1e6 - Math.round(value * 1e6)) > 1e-6) {
+    throw new ProductionCompletionError(`The ${label} can have at most 6 decimal places.`);
+  }
+  const unit = String(options.unit || "").trim();
+  if (unit && DISCRETE_OUTPUT_UNIT.test(unit) && !Number.isInteger(value)) {
+    throw new ProductionCompletionError(`The ${label} must be a whole number of ${unit}.`);
+  }
+  return value;
+}
+
+/** The unit the run's output is counted in: the BOM yield unit, else the finished-good stock unit. */
+async function runOutputUnit(supabase: SupabaseClient, companyId: string, run: ProductionRunRow): Promise<string | null> {
+  if (run.bom_id) {
+    const { data } = await supabase
+      .from("vyron_cost_boms")
+      .select("yield_unit")
+      .eq("id", run.bom_id)
+      .eq("company_id", companyId)
+      .maybeSingle();
+    if (data?.yield_unit) return String(data.yield_unit);
+  }
+  if (run.product_id) {
+    const { data } = await supabase
+      .from("vyron_cost_stock_items")
+      .select("unit")
+      .eq("company_id", companyId)
+      .eq("entity_type", "finished_goods")
+      .eq("entity_id", run.product_id)
+      .maybeSingle();
+    if (data?.unit) return String(data.unit);
+  }
+  return null;
+}
+
 export type CompleteProductionInput = {
-  actual_qty: number;
+  /** As typed by staff. Required; blank is refused, never read as 0 or as the planned quantity. */
+  actual_qty: unknown;
+  /** Optional; recorded separately and never added to stock. */
+  rejected_qty?: unknown;
+  rework_qty?: unknown;
   line_actuals?: Array<{ line_id: string; actual_qty: number }>;
   wastage?: Array<{
     waste_category: string;
@@ -868,10 +955,23 @@ export async function completeProductionRun(
   input: CompleteProductionInput
 ) {
   const run = await getProductionRun(supabase, runId, companyId);
-  if (!run) throw new Error("Production run not found.");
-  if (run.status !== "In Production" && run.status !== "Approved") {
-    throw new Error(`Cannot complete from status ${run.status}. Start production first.`);
+  if (!run) throw new ProductionCompletionError("Production run not found.", 404);
+  if (run.status === COMPLETING_STATUS) {
+    throw new ProductionCompletionError(`${run.run_number} is already being completed. Refresh the page to see the result.`, 409);
   }
+  if (run.status === "Completed") {
+    throw new ProductionCompletionError(`${run.run_number} is already completed; its recorded output cannot be overwritten.`, 409);
+  }
+  if (run.status !== "In Production" && run.status !== "Approved") {
+    throw new ProductionCompletionError(`Cannot complete from status ${run.status}. Start production first.`, 409);
+  }
+
+  // Actual output is what staff counted — never inherited from the plan. Blank is
+  // refused; an explicit 0 is accepted. Rejected / rework are optional and separate.
+  const outputUnit = await runOutputUnit(supabase, companyId, run);
+  const actualQty = roundQty(parseProductionQuantity(input.actual_qty, "actual quantity produced", { required: true, unit: outputUnit })!);
+  const rejectedQty = parseProductionQuantity(input.rejected_qty, "rejected quantity", { required: false, unit: outputUnit });
+  const reworkQty = parseProductionQuantity(input.rework_qty, "rework quantity", { required: false, unit: outputUnit });
 
   // A stock override is recorded with who and why. "Why" was optional, so a run
   // could complete despite a shortage with no reason on record.
@@ -902,7 +1002,7 @@ export async function completeProductionRun(
    * 17 units while finished-goods stock never moved. Refuse instead: a run must
    * never claim output it cannot post.
    */
-  if (roundQty(input.actual_qty) > 0 && !run.product_id) {
+  if (actualQty > 0 && !run.product_id) {
     throw new Error(
       "Production cannot be completed because the BOM is not linked to a finished product. Link the BOM to a product, then complete this run."
     );
@@ -921,10 +1021,31 @@ export async function completeProductionRun(
     throw new Error(`Minimum stock: ${describeMinimumBlock(minimumCheck.blocking)}. These items are set to block production; complete with a stock override to proceed.`);
   }
 
-  const actualQty = roundQty(input.actual_qty);
   const yieldPct = calcYieldPct(Number(run.planned_qty), actualQty);
   const yieldStatus = calcYieldStatus(yieldPct);
   const actor = input.completed_by || "user";
+
+  /*
+   * Claim the run before anything is posted. The conditional update succeeds for
+   * exactly one request: a double-click, a retry or a second user gets 409 and
+   * posts nothing. If posting fails the run is released back to its previous
+   * status (stock already moved is put back by the compensation below). Once all
+   * stock has moved the run is never released, so a failure after that point can
+   * never lead to a second posting — it stays "Completing" for review.
+   */
+  const { data: claimed, error: claimError } = await supabase
+    .from("vyron_cost_production_runs")
+    .update({ status: COMPLETING_STATUS, updated_at: new Date().toISOString() })
+    .eq("id", runId)
+    .eq("company_id", companyId)
+    .eq("status", run.status)
+    .select("id");
+  if (claimError) throw new Error(`The run could not be claimed for completion: ${claimError.message}`);
+  if (!claimed || claimed.length === 0) {
+    throw new ProductionCompletionError(`${run.run_number} was completed or changed by another request. Refresh the page.`, 409);
+  }
+  let releaseOnError = true;
+  try {
 
   let ingredientActual = 0;
   let packagingActual = 0;
@@ -1131,13 +1252,17 @@ export async function completeProductionRun(
       throw fgErr;
     }
   }
+  // All stock has moved: from here on the claim is never released.
+  releaseOnError = false;
 
-  await supabase
+  const { data: finished, error: finishError } = await supabase
     .from("vyron_cost_production_runs")
     .update({
       status: "Completed",
       previous_product_total_cost: previousProductTotalCost,
       actual_qty: actualQty,
+      ...(rejectedQty !== null ? { rejected_qty: rejectedQty } : {}),
+      ...(reworkQty !== null ? { rework_qty: reworkQty } : {}),
       yield_pct: yieldPct,
       yield_status: yieldStatus,
       wastage_pct: wastagePct,
@@ -1162,7 +1287,22 @@ export async function completeProductionRun(
       updated_at: new Date().toISOString(),
     })
     .eq("id", runId)
-    .eq("company_id", companyId);
+    .eq("company_id", companyId)
+    .eq("status", COMPLETING_STATUS)
+    .select("id");
+  if (finishError || !finished || finished.length === 0) {
+    await writeProductionAudit(supabase, {
+      companyId: run.company_id,
+      productionRunId: runId,
+      eventType: "Completion Not Finalised",
+      actor,
+      detail: `Stock was posted but the run could not be marked Completed (${finishError?.message || "run no longer held"}). It stays "${COMPLETING_STATUS}" so it cannot be posted twice.`,
+    });
+    throw new ProductionCompletionError(
+      `Stock for ${run.run_number} was posted, but the run could not be marked Completed. It is held as "${COMPLETING_STATUS}" so it cannot be posted twice — ask an administrator to review it.`,
+      500
+    );
+  }
 
   await writeProductionAudit(supabase, {
     companyId: run.company_id,
@@ -1172,6 +1312,24 @@ export async function completeProductionRun(
     detail: `Produced ${actualQty} units · yield ${yieldPct}% · cost ${actualCost}`,
     fieldName: "actual_qty",
     newValue: String(actualQty),
+  });
+
+  // Who captured the actual output, and that it was entered (not inherited from the plan).
+  const planned = Number(run.planned_qty || 0);
+  const varianceQty = roundQty(actualQty - planned);
+  const unitLabel = outputUnit ? ` ${outputUnit}` : "";
+  await writeProductionAudit(supabase, {
+    companyId: run.company_id,
+    productionRunId: runId,
+    eventType: ACTUAL_OUTPUT_RECORDED_EVENT,
+    actor,
+    fieldName: "actual_qty",
+    oldValue: String(planned),
+    newValue: String(actualQty),
+    detail:
+      `Actual output entered: ${actualQty}${unitLabel} against planned ${planned}${unitLabel} ` +
+      `(variance ${varianceQty > 0 ? "+" : ""}${varianceQty}${planned > 0 ? `, ${calcVariancePct(planned, actualQty)}%` : ""})` +
+      `${rejectedQty !== null ? ` · rejected ${rejectedQty}` : ""}${reworkQty !== null ? ` · rework ${reworkQty}` : ""}.`,
   });
 
   if (input.stock_override) {
@@ -1212,6 +1370,18 @@ export async function completeProductionRun(
    * its only caller; vyron_stock_movements and vyron_finished_goods remain,
    * because other subsystems still read them.
    */
+  } catch (error) {
+    if (releaseOnError) {
+      // Nothing remains posted (compensation restored it), so the run goes back to its previous status.
+      await supabase
+        .from("vyron_cost_production_runs")
+        .update({ status: run.status, updated_at: new Date().toISOString() })
+        .eq("id", runId)
+        .eq("company_id", companyId)
+        .eq("status", COMPLETING_STATUS);
+    }
+    throw error;
+  }
 
   return getProductionRun(supabase, runId, companyId);
 }

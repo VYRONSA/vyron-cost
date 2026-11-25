@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { VyronPremiumPageShell } from "@/components/vyron-premium/VyronPremiumPageShell";
 import { useManufacturingPermissions } from "@/hooks/useModulePermissions";
 import { formatMoney } from "@/lib/vyron-cost-data";
@@ -18,6 +18,10 @@ type Run = {
   product_name_snapshot: string | null;
   planned_qty: number;
   actual_qty: number;
+  rejected_qty?: number | null;
+  rework_qty?: number | null;
+  completed_by?: string | null;
+  completed_at?: string | null;
   yield_pct: number;
   yield_status: string | null;
   wastage_pct: number;
@@ -63,7 +67,11 @@ export default function ProductionRunDetailClient({ runId }: { runId: string }) 
   const [run, setRun] = useState<Run | null>(null);
   const [shortages, setShortages] = useState<Shortage[]>([]);
   const [minimumWarnings, setMinimumWarnings] = useState<MinimumWarning[]>([]);
+  // Actual output starts blank: staff enter what was produced; it is never pre-filled from the plan.
   const [actualQty, setActualQty] = useState("");
+  const [rejectedQty, setRejectedQty] = useState("");
+  const [reworkQty, setReworkQty] = useState("");
+  const submittingRef = useRef(false);
   const [overrideReason, setOverrideReason] = useState("");
   const [wasteLine, setWasteLine] = useState("");
   const [wasteQty, setWasteQty] = useState("");
@@ -80,7 +88,6 @@ export default function ProductionRunDetailClient({ runId }: { runId: string }) 
       .then((d) => {
         if (d.ok) {
           setRun(d.run);
-          setActualQty(String(d.run.actual_qty || d.run.planned_qty || ""));
           setMessage("");
         } else {
           setRun(null);
@@ -122,11 +129,31 @@ export default function ProductionRunDetailClient({ runId }: { runId: string }) 
   }
 
   async function complete(withOverride = false) {
-    if (!confirmMinimums(minimumWarnings, "Complete")) return;
+    if (submittingRef.current) return;
     if (!canComplete) {
       setMessage("You do not have permission to complete production runs.");
       return;
     }
+    // Same rules as the server (which enforces them): blank refused, zero allowed, no negatives.
+    const actualText = actualQty.trim();
+    if (!actualText) {
+      setMessage("Enter the actual quantity produced. It is not taken from the planned quantity.");
+      return;
+    }
+    const actualNumber = Number(actualText);
+    if (!Number.isFinite(actualNumber) || actualNumber < 0) {
+      setMessage("The actual quantity produced must be zero or more.");
+      return;
+    }
+    for (const [label, text] of [["Rejected", rejectedQty], ["Rework", reworkQty]] as const) {
+      const t = text.trim();
+      if (t && (!Number.isFinite(Number(t)) || Number(t) < 0)) {
+        setMessage(`${label} quantity must be zero or more, or left blank.`);
+        return;
+      }
+    }
+    if (actualNumber === 0 && !window.confirm("Record ZERO units produced for this run? Materials will still be consumed.")) return;
+    if (!confirmMinimums(minimumWarnings, "Complete")) return;
     const wastage =
       wasteLine && Number(wasteQty) > 0
         ? [
@@ -140,27 +167,40 @@ export default function ProductionRunDetailClient({ runId }: { runId: string }) 
           ]
         : [];
 
+    submittingRef.current = true;
     setLoading(true);
     const { body: workspaceBody } = poApiWorkspaceContext();
-    const res = await fetch(`/api/production/runs/${runId}/complete`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        ...workspaceBody,
-        actual_qty: Number(actualQty),
-        wastage,
-        stock_override: withOverride,
-        stock_override_reason: overrideReason,
-      }),
-    });
-    const data = await res.json();
-    setLoading(false);
+    let data: { ok?: boolean; error?: string; shortages?: Shortage[]; run?: { audit?: Array<{ event_type: string; detail?: string }> } };
+    try {
+      const res = await fetch(`/api/production/runs/${runId}/complete`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          ...workspaceBody,
+          actual_qty: actualText,
+          rejected_qty: rejectedQty.trim() || null,
+          rework_qty: reworkQty.trim() || null,
+          wastage,
+          stock_override: withOverride,
+          stock_override_reason: overrideReason,
+        }),
+      });
+      data = await res.json().catch(() => ({ ok: false, error: "Completion failed." }));
+    } catch {
+      data = { ok: false, error: "Completion failed — check your connection, then refresh before trying again." };
+    } finally {
+      submittingRef.current = false;
+      setLoading(false);
+    }
     if (!data.ok) {
       if (data.shortages) setShortages(data.shortages);
-      setMessage(data.error === "Stock shortage" ? "Insufficient stock — override required to complete." : data.error);
+      setMessage(data.error === "Stock shortage" ? "Insufficient stock — override required to complete." : data.error || "Completion failed.");
       return;
     }
-    const held = (data.run?.audit || []).find((a: { event_type: string }) => a.event_type === "Product Cost Update Held");
+    setActualQty("");
+    setRejectedQty("");
+    setReworkQty("");
+    const held = (data.run?.audit || []).find((a) => a.event_type === "Product Cost Update Held");
     setMessage(
       held
         ? `Production completed and posted to stock. Product cost NOT updated: ${held.detail}`
@@ -343,6 +383,18 @@ export default function ProductionRunDetailClient({ runId }: { runId: string }) 
         <div className="rounded-[2rem] border border-[#2C5A6B]/20 bg-[#2C5A6B]/10 p-6">
           <h3 className="text-sm font-black uppercase text-[#2F7C40]">Variance Analysis</h3>
           <div className="mt-4 grid gap-3 sm:grid-cols-3 text-sm font-bold">
+            <div>Planned output: {run.planned_qty}</div>
+            <div>Actual output: {run.actual_qty}</div>
+            <div>
+              Output variance: {Number(run.actual_qty) - Number(run.planned_qty) > 0 ? "+" : ""}
+              {Math.round((Number(run.actual_qty) - Number(run.planned_qty)) * 1e6) / 1e6}
+            </div>
+            <div>Rejected: {run.rejected_qty ?? "Not recorded"}</div>
+            <div>Rework: {run.rework_qty ?? "Not recorded"}</div>
+            <div>
+              Recorded by: {run.completed_by || "—"}
+              {run.completed_at ? ` · ${new Date(run.completed_at).toLocaleString()}` : ""}
+            </div>
             <div>Cost variance: {run.cost_variance_pct}%</div>
             <div>Usage variance: {run.usage_variance_pct}%</div>
             <div>Efficiency: {run.production_efficiency_pct}%</div>
@@ -358,18 +410,48 @@ export default function ProductionRunDetailClient({ runId }: { runId: string }) 
             </ul>
           ) : null}
         </div>
-      ) : (
+      ) : run.status === "Completing" ? (
+        <div className="rounded-[2rem] border border-amber-200 bg-amber-50 p-6 text-sm font-semibold text-amber-900">
+          This run is being completed by another request. Refresh in a moment. If it stays in this state, stock was posted but
+          the completion was not finalised — ask an administrator to review the audit trail below before doing anything else.
+        </div>
+      ) : run.status === "Approved" || run.status === "In Production" ? (
         <div className="rounded-[2rem] bg-white p-6 shadow-sm">
           <h3 className="text-sm font-black uppercase text-slate-700">Complete production</h3>
-          <div className="mt-4 grid gap-4 sm:grid-cols-2">
+          <p className="mt-1 text-xs font-semibold text-slate-500">
+            Enter the quantity actually produced (good output received into stock). It is not taken from the planned quantity
+            of {run.planned_qty}; enter 0 if nothing usable was produced. Rejected and rework quantities are recorded separately
+            and are not added to stock.
+          </p>
+          <div className="mt-4 grid gap-4 sm:grid-cols-3">
             <div>
-              <label className="text-xs font-black uppercase">Actual quantity produced</label>
+              <label className="text-xs font-black uppercase" htmlFor="actual-qty">Actual quantity produced (required)</label>
               <input
+                id="actual-qty"
                 type="number"
+                min={0}
+                step="any"
+                inputMode="decimal"
+                required
+                placeholder={`Planned ${run.planned_qty}`}
                 value={actualQty}
                 onChange={(e) => setActualQty(e.target.value)}
                 className="mt-1 w-full rounded-xl border px-4 py-2"
               />
+              {actualQty.trim() !== "" && Number.isFinite(Number(actualQty)) ? (
+                <p className="mt-1 text-xs font-bold text-slate-600">
+                  Variance vs planned: {Number(actualQty) - Number(run.planned_qty) > 0 ? "+" : ""}
+                  {Math.round((Number(actualQty) - Number(run.planned_qty)) * 1e6) / 1e6}
+                </p>
+              ) : null}
+            </div>
+            <div>
+              <label className="text-xs font-black uppercase" htmlFor="rejected-qty">Rejected quantity (optional)</label>
+              <input id="rejected-qty" type="number" min={0} step="any" inputMode="decimal" value={rejectedQty} onChange={(e) => setRejectedQty(e.target.value)} className="mt-1 w-full rounded-xl border px-4 py-2" />
+            </div>
+            <div>
+              <label className="text-xs font-black uppercase" htmlFor="rework-qty">Rework quantity (optional)</label>
+              <input id="rework-qty" type="number" min={0} step="any" inputMode="decimal" value={reworkQty} onChange={(e) => setReworkQty(e.target.value)} className="mt-1 w-full rounded-xl border px-4 py-2" />
             </div>
           </div>
           <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
@@ -396,7 +478,7 @@ export default function ProductionRunDetailClient({ runId }: { runId: string }) 
             <div className="mt-4 flex flex-wrap gap-3">
               <button
                 type="button"
-                disabled={loading || (shortages.length > 0 && !overrideReason.trim())}
+                disabled={loading || !actualQty.trim() || (shortages.length > 0 && !overrideReason.trim())}
                 onClick={() => void complete(shortages.length > 0)}
                 className="rounded-2xl vyron-grad-surface border border-transparent px-5 py-3 text-sm font-black text-[#F8FAFC] disabled:opacity-60"
               >
@@ -405,7 +487,7 @@ export default function ProductionRunDetailClient({ runId }: { runId: string }) 
             </div>
           ) : null}
         </div>
-      )}
+      ) : null}
 
       <div className="flex flex-wrap gap-3">
         {run.status === "Planned" && canComplete ? (
@@ -418,12 +500,8 @@ export default function ProductionRunDetailClient({ runId }: { runId: string }) 
             Start production
           </button>
         ) : null}
-        {(run.status === "Approved" || run.status === "In Production") && canComplete ? (
-          <button type="button" disabled={loading} onClick={() => void complete(false)} className="rounded-2xl vyron-grad-surface border border-transparent px-5 py-3 text-sm font-black text-white">
-            Quick complete
-          </button>
-        ) : null}
-        {run.status !== "Completed" && run.status !== "Cancelled" && canCreate ? (
+        {/* "Quick complete" removed: it completed the run at the pre-filled planned quantity. */}
+        {!["Completed", "Completing", "Cancelled", "Reversed"].includes(run.status) && canCreate ? (
           <button type="button" disabled={loading} onClick={() => void action(`/api/production/runs/${runId}/cancel`)} className="rounded-2xl border border-red-200 px-5 py-3 text-sm font-black text-red-700">
             Cancel
           </button>

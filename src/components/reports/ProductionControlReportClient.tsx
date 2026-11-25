@@ -75,7 +75,10 @@ export default function ProductionControlReportClient({
         { label: "Jobs On Hold", value: String(r.kpis.jobsOnHold) },
         { label: "Material Shortages (jobs)", value: String(r.kpis.materialShortageJobs) },
         { label: "Planned Units", value: fmt(r.kpis.plannedUnits) },
-        { label: "Actual Units", value: fmt(r.kpis.actualUnits) },
+        { label: "Actual Units (staff-entered)", value: fmt(r.kpis.actualUnitsEntered) },
+        ...(r.kpis.jobsActualUnverified
+          ? [{ label: "Unverified Historical Output", value: `${fmt(r.kpis.actualUnitsUnverified)} (${r.kpis.jobsActualUnverified} jobs)` }]
+          : []),
         { label: "Production Achievement", value: pct(r.kpis.achievementPct) },
         { label: "Outstanding Production Value", value: money(r.kpis.outstandingValue) },
       ]
@@ -290,7 +293,9 @@ export default function ProductionControlReportClient({
                       <td className="px-3 py-2 text-right tabular-nums">{fmt(p.plannedQty)}</td>
                       <td className="px-3 py-2 text-right tabular-nums">{fmt(p.actualQty)}</td>
                       <td className="px-3 py-2 text-right tabular-nums">{fmt(p.remainingQty)}</td>
-                      <td className={`px-3 py-2 text-right font-bold tabular-nums ${p.variance < 0 ? "text-rose-700" : "text-slate-900"}`}>{fmt(p.variance)}</td>
+                      <td className={`px-3 py-2 text-right font-bold tabular-nums ${(p.variance ?? 0) < 0 ? "text-rose-700" : "text-slate-900"}`}>
+                        {p.variance === null ? <span className="text-[11px] font-semibold text-slate-400">Unverified actuals</span> : fmt(p.variance)}
+                      </td>
                       <td className="px-3 py-2 text-right tabular-nums">{pct(p.achievementPct)}</td>
                       <td className="px-3 py-2 text-right tabular-nums">{fmt(p.carryForwardQty)}</td>
                     </tr>
@@ -383,8 +388,9 @@ export default function ProductionControlReportClient({
           <Section title="Production performance">
             <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
               <Metric label="Total planned output" value={fmt(r.kpis.plannedUnits)} />
-              <Metric label="Total actual output" value={fmt(r.kpis.actualUnits)} />
-              <Metric label="Production variance" value={fmt(r.kpis.actualUnits - r.kpis.plannedUnits)} />
+              <Metric label="Actual output (staff-entered)" value={fmt(r.kpis.actualUnitsEntered)} />
+              <Metric label="Unverified historical output" value={r.kpis.jobsActualUnverified ? fmt(r.kpis.actualUnitsUnverified) : "None"} />
+              <Metric label="Production variance" value={r.kpis.varianceUnits === null ? "Not available" : fmt(r.kpis.varianceUnits)} />
               <Metric label="Schedule adherence" value={pct(r.kpis.scheduleAdherencePct)} />
               <Metric label="On-time completion" value={pct(r.kpis.onTimeCompletionPct)} />
               <Metric label="Overdue jobs" value={String(r.kpis.jobsOverdue)} />
@@ -479,7 +485,14 @@ function JobRow({ job: j, open, flagged, onToggle }: { job: ProductionJob; open:
         </td>
         <td className={`px-3 py-2 whitespace-nowrap ${j.overdue ? "font-black text-rose-700" : ""}`}>{j.requiredDate ?? <span className="text-slate-400">Not captured</span>}</td>
         <td className="px-3 py-2 text-right tabular-nums">{fmt(j.plannedQty)}</td>
-        <td className="px-3 py-2 text-right tabular-nums">{j.actualRecorded ? fmt(j.actualQty) : <span className="text-slate-400">Not recorded</span>}</td>
+        <td className="px-3 py-2 text-right tabular-nums">
+          {j.actualRecorded ? fmt(j.actualQty) : <span className="text-slate-400">Not recorded</span>}
+          {j.actualSource === "unverified" ? (
+            <span className="block text-[10px] font-black uppercase text-amber-700" title="Completed when the form pre-filled actual with planned; not an independent count.">
+              Unverified
+            </span>
+          ) : null}
+        </td>
         <td className="px-3 py-2 text-right font-bold tabular-nums">{fmt(j.outstandingQty)}</td>
         <td className="px-3 py-2 whitespace-nowrap">
           <span className={`inline-flex rounded-full px-2 py-0.5 text-[10px] font-black uppercase ${STATUS_TONE[j.status] ?? ""}`}>{j.status}</span>
@@ -487,7 +500,12 @@ function JobRow({ job: j, open, flagged, onToggle }: { job: ProductionJob; open:
         </td>
         <td className={`px-3 py-2 ${j.urgent ? "font-black text-orange-700" : "text-slate-600"}`}>{j.priority ?? "—"}</td>
         <td className="px-3 py-2 text-slate-600">{j.area ?? "—"}</td>
-        <td className="px-3 py-2 text-slate-600">{j.responsible ?? "—"}</td>
+        <td className="px-3 py-2 text-slate-600">
+          {j.responsible ?? "—"}
+          {j.responsibleSource && j.responsibleSource !== "captured" ? (
+            <span className="block text-[10px] font-bold text-slate-400">{j.responsibleSource} (not assigned)</span>
+          ) : null}
+        </td>
         <td className={`px-3 py-2 font-bold ${j.materialStatus === "Short" ? "text-rose-700" : j.materialStatus === "Ready" ? "text-emerald-700" : "text-slate-500"}`}>
           {j.materialStatus}
         </td>

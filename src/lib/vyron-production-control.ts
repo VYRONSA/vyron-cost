@@ -1,5 +1,6 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { getBomCompletenessReport, type BomCompletenessRow } from "@/lib/vyron-bom-completeness";
+import { ACTUAL_OUTPUT_RECORDED_EVENT, type ActualOutputSource } from "@/lib/vyron-production-actuals";
 
 /**
  * Daily Production Control Report.
@@ -16,6 +17,13 @@ import { getBomCompletenessReport, type BomCompletenessRow } from "@/lib/vyron-b
  *  - Planned = the run's planned_qty, which completion never overwrites.
  *  - Actual = actual_qty of a COMPLETED run only. A run in production has no
  *    recorded output yet, so its actual is 0, never its plan.
+ *  - Actual provenance: a completed run whose actual was typed by staff carries
+ *    the "Actual Output Recorded" audit event. Runs completed before that rule
+ *    (when the form pre-filled actual with planned) are "unverified": their
+ *    actual is shown as recorded but never as measured — variance and
+ *    achievement are not calculated from them.
+ *  - Actual is good output posted to stock; rejected and rework are recorded in
+ *    addition to it, so first-pass yield = actual / (actual + rejected + rework).
  *  - Schedule date = planned_date when captured, otherwise the date the run was
  *    created (its planning date) — always labelled with its source.
  *  - Required date, priority, area, rejected/rework and downtime are reported
@@ -93,7 +101,10 @@ export type ProductionJob = {
   plannedQty: number;
   actualQty: number;
   actualRecorded: boolean;
+  /** Completed jobs only: "entered" = typed by staff; "unverified" = historical, pre-filled era. */
+  actualSource: ActualOutputSource | null;
   outstandingQty: number;
+  /** Null unless the actual is recorded AND staff-entered. */
   variance: number | null;
   achievementPct: number | null;
   status: JobStatus;
@@ -101,6 +112,8 @@ export type ProductionJob = {
   priority: string | null;
   area: string | null;
   responsible: string | null;
+  /** Where `responsible` came from: the captured responsible person, or a fallback that is labelled as such. */
+  responsibleSource: "captured" | "started by" | "created by" | null;
   carriedForward: boolean;
   overdue: boolean | null;
   urgent: boolean;
@@ -144,10 +157,12 @@ export type ProductSummary = {
   plannedQty: number;
   actualQty: number;
   remainingQty: number;
-  variance: number;
+  /** Null when any completed job in the group carries an unverified historical actual. */
+  variance: number | null;
   achievementPct: number | null;
   carryForwardQty: number;
   jobs: number;
+  unverifiedJobs: number;
 };
 
 export type PeriodBucket = {
@@ -161,6 +176,7 @@ export type PeriodBucket = {
   actualQty: number;
   achievementPct: number | null;
   productionCost: number;
+  unverifiedJobs: number;
 };
 
 export type ProductionControlReport = {
@@ -184,7 +200,14 @@ export type ProductionControlReport = {
     jobsCarriedForward: number;
     materialShortageJobs: number;
     plannedUnits: number;
+    /** All recorded actual output (staff-entered + unverified historical). */
     actualUnits: number;
+    actualUnitsEntered: number;
+    actualUnitsUnverified: number;
+    jobsActualEntered: number;
+    jobsActualUnverified: number;
+    /** actual − planned; null when any completed job in scope carries an unverified actual. */
+    varianceUnits: number | null;
     achievementPct: number | null;
     outstandingValue: number | null;
     outstandingValueExcludedJobs: number;
@@ -244,7 +267,8 @@ function jobStatus(run: RunRow): JobStatus {
   if (s === "Cancelled") return "Cancelled";
   if (s === "Reversed") return "Reversed";
   if (run.on_hold === true) return "On Hold";
-  if (s === "In Production") return "In Production";
+  // "Completing" is the transient completion claim: still open until the output is posted.
+  if (s === "In Production" || s === "Completing") return "In Production";
   return "Not Started";
 }
 
@@ -263,6 +287,11 @@ export type ProductionControlInput = {
   bomRows: BomCompletenessRow[];
   /** False when the production-control columns are not in the database yet. */
   controlFieldsAvailable: boolean;
+  /**
+   * Runs whose actual output was typed by staff ("Actual Output Recorded" audit
+   * event). Completed runs not in this set are treated as unverified.
+   */
+  actualEnteredRunIds?: Set<string>;
 };
 
 export function buildProductionControlReport(input: ProductionControlInput): ProductionControlReport {
@@ -365,6 +394,15 @@ export function buildProductionControlReport(input: ProductionControlInput): Pro
     const planned = num(run.planned_qty);
     const actualRecorded = status === "Completed";
     const actual = actualRecorded ? num(run.actual_qty) : 0;
+    const actualSource: ActualOutputSource | null = actualRecorded
+      ? input.actualEnteredRunIds?.has(String(run.id))
+        ? "entered"
+        : "unverified"
+      : null;
+    const measured = actualSource === "entered";
+    const responsiblePerson = str(run.responsible_person);
+    const startedBy = str(run.started_by);
+    const createdBy = str(run.created_by);
     const outstanding = status === "Cancelled" || status === "Completed" || status === "Reversed" ? 0 : Math.max(0, planned - actual);
     const required = isoDate(run.due_date);
     const overdue = required ? isOpen(status) && required < today : null;
@@ -396,14 +434,16 @@ export function buildProductionControlReport(input: ProductionControlInput): Pro
       plannedQty: planned,
       actualQty: actual,
       actualRecorded,
+      actualSource,
       outstandingQty: outstanding,
-      variance: actualRecorded ? round(actual - planned) : null,
-      achievementPct: actualRecorded && planned > 0 ? round((actual / planned) * 100, 1) : null,
+      variance: measured ? round(actual - planned) : null,
+      achievementPct: measured && planned > 0 ? round((actual / planned) * 100, 1) : null,
       status,
       systemStatus: String(run.status),
       priority,
       area: str(run.production_area),
-      responsible: str(run.responsible_person) || str(run.started_by) || str(run.created_by),
+      responsible: responsiblePerson || startedBy || createdBy,
+      responsibleSource: responsiblePerson ? "captured" : startedBy ? "started by" : createdBy ? "created by" : null,
       carriedForward: carried,
       overdue,
       urgent: priority === "Urgent" || priority === "High",
@@ -458,6 +498,7 @@ export function buildProductionControlReport(input: ProductionControlInput): Pro
       achievementPct: null,
       carryForwardQty: 0,
       jobs: 0,
+      unverifiedJobs: 0,
     };
     if (j.carriedForward) e.carryForwardQty += j.outstandingQty;
     else {
@@ -465,6 +506,7 @@ export function buildProductionControlReport(input: ProductionControlInput): Pro
       e.actualQty += j.actualQty;
       e.remainingQty += j.outstandingQty;
       e.jobs += 1;
+      if (j.actualSource === "unverified") e.unverifiedJobs += 1;
     }
     byProduct.set(k, e);
   }
@@ -475,8 +517,8 @@ export function buildProductionControlReport(input: ProductionControlInput): Pro
       actualQty: round(p.actualQty),
       remainingQty: round(p.remainingQty),
       carryForwardQty: round(p.carryForwardQty),
-      variance: round(p.actualQty - p.plannedQty),
-      achievementPct: p.plannedQty > 0 ? round((p.actualQty / p.plannedQty) * 100, 1) : null,
+      variance: p.unverifiedJobs ? null : round(p.actualQty - p.plannedQty),
+      achievementPct: !p.unverifiedJobs && p.plannedQty > 0 ? round((p.actualQty / p.plannedQty) * 100, 1) : null,
     }))
     .sort((a, b) => b.plannedQty - a.plannedQty || a.product.localeCompare(b.product));
 
@@ -496,9 +538,11 @@ export function buildProductionControlReport(input: ProductionControlInput): Pro
       actualQty: 0,
       achievementPct: null,
       productionCost: 0,
+      unverifiedJobs: 0,
     };
     b.jobs += 1;
     if (j.status === "Completed") b.completed += 1;
+    if (j.actualSource === "unverified") b.unverifiedJobs += 1;
     if (j.status === "Cancelled") b.cancelled += 1;
     else {
       b.plannedQty += j.plannedQty;
@@ -513,7 +557,7 @@ export function buildProductionControlReport(input: ProductionControlInput): Pro
       plannedQty: round(b.plannedQty),
       actualQty: round(b.actualQty),
       productionCost: round(b.productionCost, 2),
-      achievementPct: b.plannedQty > 0 ? round((b.actualQty / b.plannedQty) * 100, 1) : null,
+      achievementPct: !b.unverifiedJobs && b.plannedQty > 0 ? round((b.actualQty / b.plannedQty) * 100, 1) : null,
     }))
     .sort((a, b) => a.from.localeCompare(b.from));
 
@@ -582,7 +626,9 @@ export function buildProductionControlReport(input: ProductionControlInput): Pro
   const completed = live.filter((j) => j.status === "Completed");
   const withPlannedDate = completed.filter((j) => j.scheduleSource === "planned");
   const withDue = completed.filter((j) => j.requiredDate);
-  const quality = completed.filter((j) => j.rejectedQty !== null || j.reworkQty !== null);
+  const quality = completed.filter((j) => j.actualSource === "entered" && (j.rejectedQty !== null || j.reworkQty !== null));
+  const entered = completed.filter((j) => j.actualSource === "entered");
+  const unverified = completed.filter((j) => j.actualSource === "unverified");
   const downtime = jobs.filter((j) => j.downtimeMinutes !== null);
   const plannedUnits = live.reduce((s, j) => s + j.plannedQty, 0);
   const actualUnits = live.reduce((s, j) => s + j.actualQty, 0);
@@ -601,7 +647,13 @@ export function buildProductionControlReport(input: ProductionControlInput): Pro
     materialShortageJobs: jobs.filter((j) => j.materialStatus === "Short").length,
     plannedUnits: round(plannedUnits),
     actualUnits: round(actualUnits),
-    achievementPct: plannedUnits > 0 ? round((actualUnits / plannedUnits) * 100, 1) : null,
+    actualUnitsEntered: round(entered.reduce((s, j) => s + j.actualQty, 0)),
+    actualUnitsUnverified: round(unverified.reduce((s, j) => s + j.actualQty, 0)),
+    jobsActualEntered: entered.length,
+    jobsActualUnverified: unverified.length,
+    // Plan attainment is only stated when every recorded actual in scope was entered by staff.
+    varianceUnits: unverified.length ? null : round(actualUnits - plannedUnits),
+    achievementPct: !unverified.length && plannedUnits > 0 ? round((actualUnits / plannedUnits) * 100, 1) : null,
     outstandingValue: outstandingJobs.some((j) => j.outstandingValue !== null)
       ? round(outstandingJobs.reduce((s, j) => s + (j.outstandingValue ?? 0), 0), 2)
       : outstandingJobs.length
@@ -616,11 +668,12 @@ export function buildProductionControlReport(input: ProductionControlInput): Pro
     onTimeCompletionPct: withDue.length ? round((withDue.filter((j) => j.onTime).length / withDue.length) * 100, 1) : null,
     rejectedUnits: quality.length ? round(quality.reduce((s, j) => s + (j.rejectedQty ?? 0), 0)) : null,
     reworkUnits: quality.length ? round(quality.reduce((s, j) => s + (j.reworkQty ?? 0), 0)) : null,
+    // Actual is good output posted to stock; rejected and rework are recorded in addition to it.
     firstPassYieldPct: (() => {
-      const out = quality.reduce((s, j) => s + j.actualQty, 0);
-      if (!quality.length || out <= 0) return null;
+      const good = quality.reduce((s, j) => s + j.actualQty, 0);
       const bad = quality.reduce((s, j) => s + (j.rejectedQty ?? 0) + (j.reworkQty ?? 0), 0);
-      return round(Math.max(0, ((out - bad) / out) * 100), 1);
+      if (!quality.length || good + bad <= 0) return null;
+      return round((good / (good + bad)) * 100, 1);
     })(),
     downtimeMinutes: downtime.length ? round(downtime.reduce((s, j) => s + (j.downtimeMinutes ?? 0), 0), 1) : null,
     wasteUnits: round(jobs.reduce((s, j) => s + j.wasteQty, 0)),
@@ -628,13 +681,16 @@ export function buildProductionControlReport(input: ProductionControlInput): Pro
 
   /* --------------------------------------------------------- disclosures */
   const dataNotes: string[] = [];
-  const equal = completed.filter((j) => Math.abs(j.actualQty - j.plannedQty) < 0.00005).length;
-  if (completed.length && equal === completed.length) {
+  if (unverified.length) {
+    const equal = unverified.filter((j) => Math.abs(j.actualQty - j.plannedQty) < 0.00005).length;
     dataNotes.push(
-      `Actual output equals planned output on all ${completed.length} completed job(s) in this period. The completion form pre-fills the actual quantity with the planned quantity, so these actuals are as recorded and may not be independent counts — confirm the actual quantity when completing a run.`
+      `${unverified.length} of ${completed.length} completed job(s) were completed before actual output had to be entered by staff — the completion form then pre-filled the actual with the planned quantity` +
+        `${equal ? ` (${equal} record actual exactly equal to planned)` : ""}. Their actuals are shown as "Unverified": as recorded, not independently measured. ` +
+        "Variance and achievement are not calculated from them, and no historical record has been changed."
     );
-  } else if (equal > 0) {
-    dataNotes.push(`${equal} of ${completed.length} completed job(s) record actual exactly equal to planned (the completion form pre-fills actual with planned).`);
+  }
+  if (entered.length) {
+    dataNotes.push(`${entered.length} completed job(s) carry an actual output entered by staff at completion (who and when are in each run's audit trail).`);
   }
   const createdDated = jobs.filter((j) => j.scheduleSource === "created").length;
   if (createdDated) {
@@ -650,9 +706,15 @@ export function buildProductionControlReport(input: ProductionControlInput): Pro
     { metric: "Machine utilisation", reason: "No machine or work-centre records exist." },
     { metric: "Labour efficiency", reason: "No attendance or clocked labour hours are captured against runs." },
   ];
+  if (unverified.length) {
+    unavailable.push({
+      metric: "Production achievement / variance",
+      reason: `${unverified.length} completed job(s) in the period carry unverified historical actuals (pre-filled from plan), so plan attainment cannot be measured.`,
+    });
+  }
   if (kpis.scheduleAdherencePct === null) unavailable.push({ metric: "Schedule adherence", reason: "No completed job in the period has a captured planned date." });
   if (kpis.onTimeCompletionPct === null) unavailable.push({ metric: "On-time completion", reason: "No completed job in the period has a captured required date." });
-  if (kpis.firstPassYieldPct === null) unavailable.push({ metric: "First-pass yield / rejects / rework", reason: "No rejected or rework quantity captured on completed jobs." });
+  if (kpis.firstPassYieldPct === null) unavailable.push({ metric: "First-pass yield / rejects / rework", reason: "No rejected or rework quantity captured on completed jobs with a staff-entered actual." });
   if (kpis.downtimeMinutes === null) unavailable.push({ metric: "Downtime", reason: "No downtime captured on jobs in the period." });
 
   return {
@@ -781,6 +843,22 @@ export async function getProductionControlReport(
     wastage = [];
   }
 
+  // Which completed runs carry a staff-entered actual. If the audit log cannot be
+  // read, every completed run stays "unverified" — never the other way round.
+  const actualEnteredRunIds = new Set<string>();
+  try {
+    const marks = await loadAll<{ production_run_id: string | null }>(
+      supabase,
+      "vyron_cost_production_audit_log",
+      "id, production_run_id",
+      companyId,
+      { column: "event_type", values: [ACTUAL_OUTPUT_RECORDED_EVENT] }
+    );
+    for (const m of marks) if (m.production_run_id) actualEnteredRunIds.add(String(m.production_run_id));
+  } catch {
+    // Unreadable audit log: all historical actuals are reported as unverified.
+  }
+
   const productCodes = new Map<string, string>();
   for (const r of bomReport.rows) if (r.productCode) productCodes.set(r.productId, r.productCode);
 
@@ -798,5 +876,6 @@ export async function getProductionControlReport(
     wastage,
     bomRows: bomReport.rows,
     controlFieldsAvailable,
+    actualEnteredRunIds,
   });
 }

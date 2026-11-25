@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { memberDisplayName } from "@/lib/vyron-audit-actor";
-import { completeProductionRun } from "@/lib/vyron-manufacturing";
+import { completeProductionRun, ProductionCompletionError } from "@/lib/vyron-manufacturing";
 import { getSupabaseAdmin, isSupabaseServiceRoleConfigured } from "@/lib/supabase-server";
 import {
   manufacturingCompanyContextFromRequest,
@@ -26,7 +26,10 @@ export async function POST(request: NextRequest, context: { params: Promise<{ id
     const session = await requireWorkspacePermission("manufacturing.runs.complete");
     const companyId = await requireManufacturingCompanyId(supabase, manufacturingCompanyContextFromRequest(request, body));
     const run = await completeProductionRun(supabase, companyId, id, {
-      actual_qty: Number(body.actual_qty || 0),
+      // Passed through as typed: blank is refused server-side, never read as 0 or as the plan.
+      actual_qty: body.actual_qty,
+      rejected_qty: body.rejected_qty,
+      rework_qty: body.rework_qty,
       line_actuals: body.line_actuals,
       wastage: body.wastage,
       stock_override: Boolean(body.stock_override),
@@ -39,6 +42,9 @@ export async function POST(request: NextRequest, context: { params: Promise<{ id
     if (error instanceof Error && error.message === "STOCK_SHORTAGE") {
       const shortages = (error as Error & { shortages?: unknown }).shortages;
       return NextResponse.json({ ok: false, error: "Stock shortage", shortages }, { status: 409 });
+    }
+    if (error instanceof ProductionCompletionError) {
+      return NextResponse.json({ ok: false, error: error.message }, { status: error.status });
     }
     return workspaceAccessErrorResponse(error, "Complete failed.");
   }

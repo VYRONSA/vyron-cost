@@ -123,6 +123,7 @@
     "test:production-control": "node scripts/test-production-control.mjs",
     "test:job-card-pdf": "node scripts/test-job-card-pdf.mjs",
     "test:sprint-e2e-qa": "node scripts/test-sprint-e2e-qa.mjs",
+    "test:production-actual-output-qa": "node scripts/test-production-actual-output-qa.mjs",
     "test:document-numbering-pg": "node scripts/test-document-numbering-pg.mjs",
     "docs:whatsapp-guide": "node scripts/docs/build-whatsapp-guide.mjs",
     "test:sprint-premigration-qa": "node scripts/test-sprint-premigration-qa.mjs"

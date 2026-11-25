@@ -55,6 +55,8 @@ const input = {
   wastage: [{ production_run_id: "done", waste_qty: 1.5, waste_value: 9 }],
   bomRows: [],
   controlFieldsAvailable: true,
+  // Both completed runs had their actual typed by staff ("Actual Output Recorded" audit event).
+  actualEnteredRunIds: new Set(["done", "nodate"]),
 };
 const r = buildProductionControlReport(input);
 const job = (id) => r.jobs.find((j) => j.id === id);
@@ -97,7 +99,9 @@ check("missing ingredient stock exception", r.exceptions.some((e) => e.type === 
 check("missing cost exception (salt has no unit cost)", r.exceptions.some((e) => e.type === "Missing cost" && e.jobNumber === "PR-open1"));
 check("delayed / not started exception for carried-forward run", r.exceptions.some((e) => e.jobNumber === "PR-old" && e.type === "Production delayed"));
 check("quality exception for rejects/rework", r.exceptions.some((e) => e.type === "Quality / rework" && e.jobNumber === "PR-done"));
-check("first-pass yield = (95-3-2)/95 = 94.7%", r.kpis.firstPassYieldPct === 94.7, r.kpis.firstPassYieldPct);
+check("first-pass yield = good / (good + rejected + rework) = 95/100 = 95.0%", r.kpis.firstPassYieldPct === 95, r.kpis.firstPassYieldPct);
+check("variance units = 105 - 200 = -95", r.kpis.varianceUnits === -95, r.kpis.varianceUnits);
+check("entered actual units 105; nothing unverified", r.kpis.actualUnitsEntered === 105 && r.kpis.actualUnitsUnverified === 0 && r.kpis.jobsActualUnverified === 0);
 check("on-time completion 100% (done by due date)", r.kpis.onTimeCompletionPct === 100, r.kpis.onTimeCompletionPct);
 check("schedule adherence 100% (completed on planned date)", r.kpis.scheduleAdherencePct === 100, r.kpis.scheduleAdherencePct);
 check("downtime not captured -> null + listed unavailable", r.kpis.downtimeMinutes === null && r.unavailable.some((u) => u.metric === "Downtime"));
@@ -108,13 +112,31 @@ check("outstanding value = (50+40+30) x 12 = 1440", r.kpis.outstandingValue === 
 check("waste recorded on job", job("done").wasteQty === 1.5);
 check("note: run without planned date disclosed", r.dataNotes.some((n) => /no planned production date/.test(n)));
 
-console.log("Disclosure when every actual equals plan");
-const allEqual = buildProductionControlReport({
-  ...input,
-  runs: [run("a", { status: "Completed", planned_qty: 10, actual_qty: 10, planned_date: TODAY, completed_at: "2026-11-25T10:00:00Z" })],
-  runLines: [],
-});
-check("pre-filled actuals disclosed", allEqual.dataNotes.some((n) => /pre-fills the actual quantity/.test(n)));
+console.log("Historical pre-filled actuals are unverified, never measured");
+const legacy = buildProductionControlReport({ ...input, actualEnteredRunIds: new Set(["done"]) });
+const lj = legacy.jobs.find((j) => j.id === "nodate");
+check("historical run without the audit event is 'unverified'", lj.actualSource === "unverified" && lj.actualRecorded === true);
+check("its actual is shown as recorded (10), not altered", lj.actualQty === 10);
+check("no variance / achievement from an unverified actual", lj.variance === null && lj.achievementPct === null);
+const dj = legacy.jobs.find((j) => j.id === "done");
+check("staff-entered run keeps variance -5", dj.actualSource === "entered" && dj.variance === -5);
+check("KPIs split entered 95 / unverified 10", legacy.kpis.actualUnitsEntered === 95 && legacy.kpis.actualUnitsUnverified === 10 && legacy.kpis.jobsActualUnverified === 1);
+check("period achievement + variance not available while unverified actuals are in scope", legacy.kpis.achievementPct === null && legacy.kpis.varianceUnits === null);
+check("listed under metrics not available", legacy.unavailable.some((u) => u.metric === "Production achievement / variance"));
+check("product row variance not stated, unverified job counted", legacy.products[0].variance === null && legacy.products[0].unverifiedJobs === 1);
+check("daily bucket achievement not stated", legacy.buckets.every((b) => b.achievementPct === null));
+check("disclosure note names the pre-fill and that history is unchanged", legacy.dataNotes.some((n) => /pre-filled the actual with the planned quantity/.test(n) && /no historical record has been changed/.test(n)));
+const noMarks = buildProductionControlReport({ ...input, actualEnteredRunIds: undefined });
+check("no provenance information: every completed run is unverified (safe default)", noMarks.jobs.filter((j) => j.actualRecorded).every((j) => j.actualSource === "unverified"));
+check("rejects/rework of unverified jobs not used for first-pass yield", noMarks.kpis.firstPassYieldPct === null);
+
+console.log("Completion claim, responsible person");
+const claimed = buildProductionControlReport({ ...input, runs: [...runs, run("claim", { status: "Completing", planned_qty: 5, planned_date: TODAY })] });
+const cj = claimed.jobs.find((j) => j.id === "claim");
+check("a run being completed ('Completing') is still open / in production", cj.status === "In Production" && cj.outstandingQty === 5);
+check("responsible falls back to creator, labelled", job("open1").responsible === "Sipho" && job("open1").responsibleSource === "created by");
+const assigned = buildProductionControlReport({ ...input, runs: [run("asg", { status: "Planned", planned_date: TODAY, responsible_person: "Thandi", started_by: "X" })] });
+check("captured responsible person shown as captured", assigned.jobs[0].responsible === "Thandi" && assigned.jobs[0].responsibleSource === "captured");
 
 console.log("Weekly / monthly summaries");
 const weekly = buildProductionControlReport({ ...input, from: "2026-11-17", to: "2026-11-30", view: "weekly" });
@@ -122,6 +144,14 @@ check("two ISO weekly buckets (Mon 16 Nov, Mon 23 Nov)", weekly.buckets.map((b) 
 check("week of 23 Nov: planned excludes cancelled (100+50+40+10=200)", weekly.buckets[1].plannedQty === 200, weekly.buckets[1].plannedQty);
 const monthly = buildProductionControlReport({ ...input, from: "2026-11-01", to: "2026-12-31", view: "monthly" });
 check("monthly buckets Nov + Dec", monthly.buckets.map((b) => b.label).join(",") === "2026-11,2026-12");
+const sum = (rep, k) => Math.round(rep.buckets.reduce((s, b) => s + b[k], 0) * 1e4) / 1e4;
+const dailyRange = buildProductionControlReport({ ...input, from: "2026-11-01", to: "2026-12-31", view: "daily" });
+check(
+  "views agree: daily and monthly bucket totals equal the KPI totals (planned)",
+  sum(dailyRange, "plannedQty") === dailyRange.kpis.plannedUnits && sum(monthly, "plannedQty") === monthly.kpis.plannedUnits && dailyRange.kpis.plannedUnits === monthly.kpis.plannedUnits,
+  [sum(dailyRange, "plannedQty"), sum(monthly, "plannedQty"), monthly.kpis.plannedUnits].join("/")
+);
+check("views agree on actual output", sum(dailyRange, "actualQty") === sum(monthly, "actualQty") && sum(monthly, "actualQty") === monthly.kpis.actualUnits);
 
 console.log(`\n${pass} passed, ${fail} failed`);
 if (fail) process.exitCode = 1;
