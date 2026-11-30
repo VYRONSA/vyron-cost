@@ -1,4 +1,5 @@
 import { randomUUID } from "crypto";
+import { SUPPLIER_TERMS_CLEARED } from "@/lib/vyron-supplier-terms";
 import { cascadeIngredientRename } from "@/lib/vyron-ingredient-rename";
 import { renameStockItemsForEntity } from "@/lib/vyron-inventory";
 import type { SupabaseClient } from "@supabase/supabase-js";
@@ -39,7 +40,7 @@ export async function createSupplier(
       phone: input.phone || null,
       risk_status: input.risk_status || "Active",
       last_price_movement: Number(input.last_price_movement || 0),
-      payment_terms: input.payment_terms || "30 Days",
+      ...SUPPLIER_TERMS_CLEARED,
       lead_time_days: Number(input.lead_time_days || 0),
       notes: input.notes || null,
       vat_number: input.vat_number || null,
@@ -83,7 +84,6 @@ export async function updateSupplier(
   if (input.phone !== undefined) patch.phone = input.phone;
   if (input.risk_status !== undefined) patch.risk_status = input.risk_status;
   if (input.last_price_movement !== undefined) patch.last_price_movement = Number(input.last_price_movement);
-  if (input.payment_terms !== undefined) patch.payment_terms = input.payment_terms;
   if (input.lead_time_days !== undefined) patch.lead_time_days = Number(input.lead_time_days);
   if (input.notes !== undefined) patch.notes = input.notes;
   if (input.vat_number !== undefined) patch.vat_number = input.vat_number;

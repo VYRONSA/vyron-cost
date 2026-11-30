@@ -30,6 +30,7 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import { normalizeName, normalizeSku, stableHash, type PlanItem } from "@/lib/data-migration/core";
 import type { FoodSockPlan, StageName } from "@/lib/data-migration/food-sock-plan";
 import { upsertVyronContact } from "@/lib/vyron-contact-master";
+import { SUPPLIER_TERMS_CLEARED } from "@/lib/vyron-supplier-terms";
 import { createRecipe } from "@/lib/vyron-cost-recipes-data";
 import { findOrCreateStockItem, hasOpeningBalance, postOpeningStockMovement } from "@/lib/vyron-inventory";
 
@@ -306,6 +307,7 @@ async function writeSuppliers(ctx: Context, items: PlanItem[]) {
           contact_email: text(p.contact_email),
           phone: text(p.phone),
           notes: p.contact_person ? `Contact person: ${p.contact_person}` : null,
+          ...SUPPLIER_TERMS_CLEARED,
         });
         if (error) throw new Error(error.message);
         await upsertVyronContact(ctx.supabase, ctx.companyId, { contact_name: name, email: text(p.contact_email), phone: text(p.phone), is_supplier: true });

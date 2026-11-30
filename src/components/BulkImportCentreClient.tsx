@@ -5,7 +5,7 @@ import { useState } from "react";
 import { VyronPremiumPageShell } from "@/components/vyron-premium/VyronPremiumPageShell";
 
 const templates = [
-  ["Suppliers", "supplier_name,category,contact_email,invoice_email,payment_terms"],
+  ["Suppliers", "supplier_name,category,contact_email,invoice_email"],
   ["Ingredients", "ingredient_name,category,supplier_name,purchase_unit,recipe_unit,purchase_cost,previous_cost,yield_percent"],
   ["Products", "product_name,category,selling_price,target_gp,linked_bom_name"],
   ["BOMs", "bom_name,line_type,line_name,quantity,unit,unit_cost,wastage_percent,yield_qty,target_gp"],

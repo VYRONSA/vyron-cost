@@ -44,7 +44,7 @@ export default function SupplierProfileClient({ profile }: { profile: SupplierIn
                 <div className="text-xs font-black uppercase tracking-[0.16em] text-blue-600">Supplier Profile</div>
                 <h2 className="mt-1 text-3xl font-black text-slate-900">{s.supplierName}</h2>
                 <p className="mt-1 text-sm font-bold text-slate-500">
-                  {s.category} · {s.isActive ? "Active" : "Inactive"} · {s.paymentTerms || "Terms on file"}
+                  {s.category} · {s.isActive ? "Active" : "Inactive"}
                 </p>
               </div>
               <div className={`rounded-2xl border px-4 py-2 text-sm font-black ${riskColour(profile.scorecard.riskLevel)}`}>

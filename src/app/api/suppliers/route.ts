@@ -47,7 +47,6 @@ export async function POST(request: NextRequest) {
       phone: body.phone,
       risk_status: body.risk_status,
       last_price_movement: body.last_price_movement,
-      payment_terms: body.payment_terms,
       lead_time_days: body.lead_time_days,
       notes: body.notes,
     });

@@ -99,7 +99,6 @@ async function persistSuppliers(
       contactEmail: row.contact_email || null,
       invoiceEmail: row.invoice_email || null,
       category: row.category || null,
-      paymentTerms: row.payment_terms || row.terms || null,
       riskStatus: row.risk_status || null,
     };
 

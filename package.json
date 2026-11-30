@@ -46,6 +46,7 @@
     "test:po-line-remove-and-totals": "node scripts/test-po-line-remove-and-totals.mjs",
     "test:browser-identity-writes": "node scripts/test-browser-identity-writes.mjs",
     "test:master-data-server-writes": "node scripts/test-master-data-server-writes.mjs",
+    "test:supplier-po-terms": "node scripts/test-supplier-po-terms-removed.mjs",
     "test:crop-fidelity": "node scripts/test-crop-fidelity.mjs",
     "test:document-email": "node scripts/test-document-email.mjs",
     "test:data-migration": "node scripts/test-data-migration.mjs",

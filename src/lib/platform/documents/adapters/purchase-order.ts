@@ -53,7 +53,6 @@ export async function buildPurchaseOrderDocumentModel(
           supplier?.website ? String(supplier.website) : null,
           supplier?.vat_number ? `VAT: ${supplier.vat_number}` : null,
           supplier?.registration_number ? `Reg: ${supplier.registration_number}` : null,
-          supplier?.payment_terms ? `Terms: ${supplier.payment_terms}` : null,
         ].filter(Boolean) as string[],
       },
     ],

@@ -11,7 +11,6 @@ export type CostSupplier = {
   phone?: string | null;
   risk_status?: string | null;
   last_price_movement?: number | null;
-  payment_terms?: string | null;
   lead_time_days?: number | null;
   notes?: string | null;
   vat_number?: string | null;
@@ -54,8 +53,8 @@ export function calculateTrueUnitCost(cost: number, yieldPercent: number) {
 }
 
 export const demoSuppliers: CostSupplier[] = [
-  { id: "demo-supplier-1", supplier_name: "Cape Premium Meats", category: "Protein", contact_email: "orders@demo.co.za", invoice_email: "invoices@demo.co.za", risk_status: "Review", last_price_movement: 12.5, payment_terms: "30 Days" },
-  { id: "demo-supplier-2", supplier_name: "PackRight Cape", category: "Packaging", contact_email: "sales@demo.co.za", invoice_email: "accounts@demo.co.za", risk_status: "Monitor", last_price_movement: 8.2, payment_terms: "30 Days" },
+  { id: "demo-supplier-1", supplier_name: "Cape Premium Meats", category: "Protein", contact_email: "orders@demo.co.za", invoice_email: "invoices@demo.co.za", risk_status: "Review", last_price_movement: 12.5 },
+  { id: "demo-supplier-2", supplier_name: "PackRight Cape", category: "Packaging", contact_email: "sales@demo.co.za", invoice_email: "accounts@demo.co.za", risk_status: "Monitor", last_price_movement: 8.2 },
 ];
 
 export const demoIngredients: CostIngredient[] = [

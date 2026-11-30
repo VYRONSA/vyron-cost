@@ -23,7 +23,6 @@ const emptyForm = {
   phone: "",
   risk_status: "Active",
   last_price_movement: "0",
-  payment_terms: "30 Days",
   lead_time_days: "0",
   notes: "",
 };
@@ -89,7 +88,6 @@ export default function SupplierManagerClient({ initialSuppliers }: { initialSup
       phone: supplier.phone || "",
       risk_status: supplier.risk_status || "Active",
       last_price_movement: String(supplier.last_price_movement || 0),
-      payment_terms: supplier.payment_terms || "30 Days",
       lead_time_days: String(supplier.lead_time_days || 0),
       notes: supplier.notes || "",
     });
@@ -117,7 +115,6 @@ export default function SupplierManagerClient({ initialSuppliers }: { initialSup
       phone: form.phone || null,
       risk_status: form.risk_status,
       last_price_movement: Number(form.last_price_movement || 0),
-      payment_terms: form.payment_terms,
       lead_time_days: Number(form.lead_time_days || 0),
       notes: form.notes || null,
       updated_at: new Date().toISOString(),

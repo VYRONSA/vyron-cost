@@ -34,6 +34,7 @@
 
 import { randomUUID } from "crypto";
 import type { SupabaseClient } from "@supabase/supabase-js";
+import { SUPPLIER_TERMS_CLEARED } from "@/lib/vyron-supplier-terms";
 
 export type SupplierMatchTier = "vat" | "exact-name" | "normalised-name" | "fuzzy" | "none";
 
@@ -63,7 +64,6 @@ export type SupplierResolutionInput = {
   contactEmail?: string | null;
   invoiceEmail?: string | null;
   category?: string | null;
-  paymentTerms?: string | null;
   riskStatus?: string | null;
 };
 
@@ -340,10 +340,10 @@ export async function resolveSupplier(
     category: input.category || "General",
     contact_email: input.contactEmail || null,
     risk_status: input.riskStatus || "Monitor",
+    ...SUPPLIER_TERMS_CLEARED,
   };
   if (input.vatNumber) payload.vat_number = input.vatNumber;
   if (input.invoiceEmail) payload.invoice_email = input.invoiceEmail;
-  if (input.paymentTerms) payload.payment_terms = input.paymentTerms;
 
   let { error } = await supabase.from("vyron_cost_suppliers").insert(payload);
 

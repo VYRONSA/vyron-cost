@@ -166,7 +166,7 @@ check("reconciliation is clean", report.reconciliation.length === 0, JSON.string
 
 const supplierA = tenantRows(db, "vyron_cost_suppliers")[0];
 check("supplier created in A", tenantRows(db, "vyron_cost_suppliers").length === 1 && supplierA.supplier_name === "QA Mills");
-check("supplier carries only source data (no invented payment terms)", !("payment_terms" in supplierA) && supplierA.notes === "Contact person: Pat");
+check("supplier carries only source data (Terms explicitly cleared, never the database default)", supplierA.payment_terms === null && supplierA.notes === "Contact person: Pat");
 check("contact master entry for A", tenantRows(db, "vyron_contacts").length === 1 && tenantRows(db, "vyron_contacts")[0].is_supplier === true);
 
 const flour = tenantRows(db, "vyron_cost_ingredients").find((r) => r.ingredient_name === "QA Flour");

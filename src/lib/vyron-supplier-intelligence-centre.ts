@@ -41,7 +41,6 @@ export type SupplierIntelligenceProfile = {
     contactEmail: string | null;
     invoiceEmail: string | null;
     contactPhone: string | null;
-    paymentTerms: string | null;
     vatNumber: string | null;
     accountNumber: string | null;
     isActive: boolean;
@@ -252,7 +251,7 @@ export function computeSupplierScorecard(input: {
  * mappers below already read; there is no account-number column.
  */
 const SUPPLIER_INTEL_COLUMNS =
-  "id, supplier_name, category, contact_email, invoice_email, contact_phone:phone, payment_terms, vat_number, is_active:active, risk_status, last_price_movement";
+  "id, supplier_name, category, contact_email, invoice_email, contact_phone:phone, vat_number, is_active:active, risk_status, last_price_movement";
 
 async function loadSupplierRows(supabase: SupabaseClient, companyId: string) {
   const { data, error } = await supabase
@@ -834,7 +833,6 @@ export async function getSupplierIntelligenceProfile(
       contactEmail: supplierRow.contact_email as string | null,
       invoiceEmail: supplierRow.invoice_email as string | null,
       contactPhone: (supplierRow.contact_phone as string | null) || null,
-      paymentTerms: (supplierRow.payment_terms as string | null) || "Net 30",
       vatNumber: (supplierRow.vat_number as string | null) || null,
       accountNumber: null, // vyron_cost_suppliers has no account-number column
       isActive: supplierRow.is_active !== false,

@@ -1,5 +1,6 @@
 import { randomUUID } from "crypto";
 import type { SupabaseClient } from "@supabase/supabase-js";
+import { SUPPLIER_TERMS_CLEARED } from "@/lib/vyron-supplier-terms";
 
 export type VyronContact = {
   id: string;
@@ -557,7 +558,7 @@ async function ensureSupplierFromContact(
       xero_contact_id: xeroContactId,
       category: "Supplier",
       risk_status: "Active",
-      payment_terms: "30 Days",
+      ...SUPPLIER_TERMS_CLEARED,
       last_price_movement: 0,
       lead_time_days: 0,
       updated_at: now,

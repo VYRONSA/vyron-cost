@@ -44,7 +44,7 @@ export function buildPreviewDocumentModel(type: PreviewDocumentType, branding: D
         branding,
         parties: [
           company,
-          { heading: "Supplier", name: "Sample Supplier (Pty) Ltd", lines: ["orders@samplesupplier.co.za", "Terms: 30 Days"] },
+          { heading: "Supplier", name: "Sample Supplier (Pty) Ltd", lines: ["orders@samplesupplier.co.za"] },
         ],
         meta: [
           { label: "PO Number", value: "PO-SAMPLE-001" },
