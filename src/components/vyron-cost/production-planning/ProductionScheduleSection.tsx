@@ -84,8 +84,11 @@ export default function ProductionScheduleSection({ canEdit }: { canEdit: boolea
     <section className="rounded-[2rem] border border-[#E2E8F0] bg-white p-5" data-testid="production-schedule">
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
-          <h2 className="text-lg font-black text-[#0B202B]">Production Schedule</h2>
-          <p className="text-xs font-semibold text-[#64748B]">Runs by planned production date. Late = planned after the earliest required date. Completing a run posts stock on the run page.</p>
+          <h2 className="text-lg font-black text-[#0B202B]">Saved Production Plans</h2>
+          <p className="text-xs font-semibold text-[#64748B]">
+            Plan documents saved before production runs were created from the plan. They do not post stock. Scheduled production runs, their output and variances are on the{" "}
+            <Link href="/reports/production-control" className="underline">Daily Production Control Report</Link>.
+          </p>
         </div>
         <div className="flex flex-wrap items-end gap-2">
           <label className="text-xs font-bold text-[#334155]">

@@ -222,7 +222,7 @@ export default function BomCompletenessReportClient({
       { key: "components", label: "Components" },
       { key: "missing", label: "Missing Components" },
       { key: "invalid", label: "Invalid Components" },
-      { key: "bom_cost", label: "BOM Cost" },
+      { key: "bom_cost", label: "BOM Cost per Unit" },
       { key: "variance", label: "Cost Variance" },
       { key: "last_updated", label: "Last Updated" },
       { key: "units_sold", label: "Units Sold" },
@@ -260,7 +260,9 @@ export default function BomCompletenessReportClient({
           String(r.componentCount),
           String(r.missingComponents),
           String(r.invalidComponents),
-          r.bomCost !== null ? formatMoney(r.bomCost) : "—",
+          r.bomCost !== null
+            ? `${formatMoney(r.bomCost)}${r.bomYieldQty !== 1 && r.bomBatchCost !== null ? ` (batch ${formatMoney(r.bomBatchCost)} / yield ${r.bomYieldQty})` : ""}`
+            : "—",
           r.costVariance !== null ? `${formatMoney(r.costVariance)} (${r.costVariancePct!.toFixed(1)}%)` : "—",
           r.lastUpdated ? r.lastUpdated.slice(0, 10) : "—",
           formatQty(r.unitsSold, 0),
@@ -446,7 +448,7 @@ export default function BomCompletenessReportClient({
             <th className="px-3 py-2.5 text-right">Components</th>
             <th className="px-3 py-2.5 text-right">Missing</th>
             <th className="px-3 py-2.5 text-right">Invalid</th>
-            <th className="px-3 py-2.5 text-right">BOM Cost</th>
+            <th className="px-3 py-2.5 text-right">BOM Cost / Unit</th>
             <th className="px-3 py-2.5 text-right">Cost Variance</th>
             <th className="px-3 py-2.5">Last Updated</th>
             <th className="px-3 py-2.5 text-right">Units Sold</th>
@@ -520,6 +522,11 @@ export default function BomCompletenessReportClient({
               </td>
               <td className="px-3 py-2 whitespace-nowrap text-right font-semibold tabular-nums text-slate-900">
                 {row.bomCost !== null ? formatMoney(row.bomCost) : <span className="text-slate-400">—</span>}
+                {row.bomCost !== null && row.bomYieldQty !== 1 && row.bomBatchCost !== null ? (
+                  <span className="block text-[10px] font-bold text-slate-500">
+                    batch {formatMoney(row.bomBatchCost)} / yield {row.bomYieldQty}
+                  </span>
+                ) : null}
               </td>
               <td
                 className={`px-3 py-2 whitespace-nowrap text-right font-black tabular-nums ${

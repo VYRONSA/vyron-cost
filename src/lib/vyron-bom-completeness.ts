@@ -88,6 +88,22 @@ export type BomLineDetail = {
   ingredientState: BomLineIngredientState;
   costState: BomLineCostState;
   zeroQuantity: boolean;
+  /**
+   * The stock item production deducts this line from. Production resolves a
+   * line by stock item entity_id = ingredient_id, so a line whose ingredient
+   * master record was deleted can still resolve here. Null when none is found
+   * (or stock items were not loaded).
+   */
+  stockItemId: string | null;
+  stockItemName: string | null;
+  stockItemUnit: string | null;
+  stockOnHand: number | null;
+  /** For a deleted ingredient: a current ingredient with the same name to relink to. */
+  relinkCandidate: { id: string; name: string } | null;
+  /** The line's unit differs from the unit the stock item is counted in. */
+  unitMismatch: boolean;
+  /** line unit cost / current cost of the item; null when either side is unknown. */
+  costRatio: number | null;
   /** Exact problems on this line, empty when the line is sound. */
   problems: string[];
 };
@@ -110,6 +126,8 @@ export type BomExceptionCode =
   | "NAME_ONLY_LINK"
   | "SHARED_BOM"
   | "UNLINKED_TEXT_LINE"
+  | "UNIT_MISMATCH"
+  | "COST_DIVERGES"
   | "SOLD_WITHOUT_USABLE_BOM";
 
 /** One precise, correctable reason. `lineIds` names the affected BOM lines. */
@@ -170,7 +188,14 @@ export type BomCompletenessRow = {
   unlinkedComponents: number;
   /** Components that legitimately cost nothing (e.g. water). Informational. */
   zeroCostComponents: number;
-  /** Null when no BOM exists or no cost can be derived from it. */
+  /** Units one batch of the BOM yields (1 when not recorded). */
+  bomYieldQty: number;
+  /** Cost of one batch: the sum of the BOM lines. Null when no cost can be derived. */
+  bomBatchCost: number | null;
+  /**
+   * Cost of ONE finished unit = batch cost / yield. This is the figure compared
+   * with the product cost. Null when no BOM exists or no cost can be derived.
+   */
   bomCost: number | null;
   /** bomCost - productCost. Null when either side is unavailable. */
   costVariance: number | null;
@@ -285,6 +310,7 @@ export type BomLineRow = {
   line_cost: number | null;
   unit?: string | null;
   line_type?: string | null;
+  wastage_percent?: number | null;
 };
 /**
  * Ingredients carry no status column, so "inactive" is not a state that exists
@@ -298,6 +324,19 @@ export type IngredientRow = {
   recipe_unit?: string | null;
 };
 
+/** The stock item a BOM line is deducted from in production (entity_id = ingredient id). */
+export type StockItemRow = {
+  id: string;
+  entity_id: string | null;
+  entity_type?: string | null;
+  description: string | null;
+  unit: string | null;
+  current_cost: number | null;
+  average_cost: number | null;
+  qty_on_hand: number | null;
+  is_active?: boolean | null;
+};
+
 /** One invoice line already reduced to what this report needs. */
 export type SalesLine = { productId: string | null; quantity: number; revenue: number; cost: number };
 
@@ -306,6 +345,8 @@ export type BomCompletenessInput = {
   boms: BomRow[];
   bomLines: BomLineRow[];
   ingredients: IngredientRow[];
+  /** Optional: enables the stock-resolution, unit and pack-cost checks. */
+  stockItems?: StockItemRow[];
   sales: SalesLine[];
   productCodes?: Map<string, string>;
   from?: string | null;
@@ -321,6 +362,58 @@ const key = (v: unknown) => String(v ?? "").trim().toLowerCase();
 /** Materiality floor for a BOM-vs-product cost disagreement. */
 const VARIANCE_PCT_THRESHOLD = 5;
 const VARIANCE_ABS_THRESHOLD = 0.1;
+
+/**
+ * A line unit cost more than this factor away from the item's current cost is
+ * reported as a probable pack-versus-unit error (a box price on a per-jar line,
+ * or the reverse). Ordinary price drift stays well inside it. Informational:
+ * it never changes the classification and never rewrites a cost.
+ */
+export const LINE_COST_DIVERGENCE_FACTOR = 2;
+
+const UNIT_ALIASES: Record<string, string> = {
+  l: "l", lt: "l", ltr: "l", litre: "l", liter: "l", litres: "l", liters: "l",
+  ml: "ml",
+  kg: "kg", kgs: "kg", kilogram: "kg", kilograms: "kg",
+  g: "g", gr: "g", gram: "g", grams: "g",
+  each: "each", ea: "each", unit: "each", units: "each", pc: "each", pcs: "each", piece: "each", pieces: "each",
+};
+/** Case, whitespace, plural and common-alias insensitive unit key. Empty when no unit. */
+export function normaliseUnit(unit: unknown): string {
+  const raw = String(unit ?? "").trim().toLowerCase();
+  if (!raw) return "";
+  if (UNIT_ALIASES[raw]) return UNIT_ALIASES[raw];
+  const singular = raw.endsWith("s") ? raw.slice(0, -1) : raw;
+  return UNIT_ALIASES[singular] ?? singular;
+}
+
+/**
+ * Whether a product may stand on a BOM, as the report decides it. Shared with
+ * the product create/update APIs so a link the report would reject can no
+ * longer be saved in the first place. Returns the reason, or null when allowed.
+ *
+ * Rejected: a Sub-BOM, an archived BOM, and a BOM owned by a different, in-use
+ * product when neither the BOM nor its owner carries this product's name
+ * (costing one product from another product's recipe).
+ */
+export function bomLinkRejection(
+  bom: Pick<BomRow, "bom_name" | "status" | "bom_purpose" | "product_id" | "finished_product_id">,
+  product: { id: string | null; product_name: string },
+  owner: Pick<ProductRow, "id" | "product_name" | "status" | "product_status"> | null
+): string | null {
+  if (key(bom.bom_purpose) === "sub-bom") return `"${bom.bom_name}" is a Sub-BOM; a finished good must use its own finished-good BOM.`;
+  if (key(bom.status) === "archived") return `"${bom.bom_name}" is archived.`;
+  if (
+    owner &&
+    String(owner.id) !== String(product.id ?? "") &&
+    !isArchivedProduct(owner) &&
+    key(owner.product_name) !== key(product.product_name) &&
+    key(bom.bom_name) !== key(product.product_name)
+  ) {
+    return `"${bom.bom_name}" is the BOM of another finished good (${owner.product_name}). Costing this product from it would give it that product's cost. Build a BOM for this product instead.`;
+  }
+  return null;
+}
 
 const INACTIVE_PRODUCT = new Set(["archived", "inactive", "discontinued", "deleted"]);
 export const isArchivedProduct = (p: Pick<ProductRow, "status" | "product_status">) =>
@@ -417,16 +510,23 @@ export function buildBomCompletenessReport(input: BomCompletenessInput): BomComp
    * the Beef Curry Pie BOM). A BOM that carries THIS product's name is still
    * accepted; the shared-BOM note on both rows surfaces the conflict.
    */
-  const ownedByAnotherActive = (bom: BomRow, product: ProductRow) => {
-    const owner = ownerOf(bom);
-    return (
-      !!owner &&
-      String(owner.id) !== String(product.id) &&
-      !isArchivedProduct(owner) &&
-      key(owner.product_name) !== key(product.product_name) &&
-      key(bom.bom_name) !== key(product.product_name)
-    );
-  };
+  const ownedByAnotherActive = (bom: BomRow, product: ProductRow) =>
+    !isSubBom(bom) && !isArchivedBom(bom) && bomLinkRejection(bom, product, ownerOf(bom)) !== null;
+
+  /* Stock resolution, exactly as production resolves a line (entity_id = ingredient id). */
+  const stockByEntity = new Map<string, StockItemRow>();
+  for (const s of input.stockItems ?? []) {
+    if (!s.entity_id) continue;
+    const existing = stockByEntity.get(String(s.entity_id));
+    if (!existing || (existing.is_active === false && s.is_active !== false)) stockByEntity.set(String(s.entity_id), s);
+  }
+  const stockLoaded = (input.stockItems?.length ?? 0) > 0;
+  /* Current ingredients by name, to name a relink target for a deleted one. */
+  const ingredientByName = new Map<string, IngredientRow>();
+  for (const i of ingredients) {
+    const k = key(i.ingredient_name);
+    if (k && !ingredientByName.has(k)) ingredientByName.set(k, i);
+  }
 
   const active = products.filter((p) => !isArchivedProduct(p));
   const archived = products.filter((p) => isArchivedProduct(p));
@@ -543,11 +643,30 @@ export function buildBomCompletenessReport(input: BomCompletenessInput): BomComp
       if (!lineHasCost) zeroCostComponents += 1;
 
       const name = String(line.line_name || "").trim() || ingredient?.ingredient_name || "Unnamed line";
+
+      /* Where production would deduct this line from, and whether that agrees with the line. */
+      const stock = line.ingredient_id ? stockByEntity.get(String(line.ingredient_id)) ?? null : null;
+      const relink =
+        ingredientState === "deleted" ? ingredientByName.get(key(line.line_name)) ?? null : null;
+      const lineUnit = line.unit?.trim() || ingredient?.recipe_unit?.trim() || null;
+      const unitMismatch =
+        !!stock && !!normaliseUnit(lineUnit) && !!normaliseUnit(stock.unit) && normaliseUnit(lineUnit) !== normaliseUnit(stock.unit);
+      const currentCost = stock
+        ? num(stock.current_cost) || num(stock.average_cost)
+        : num(ingredient?.true_unit_cost) || num(ingredient?.purchase_cost);
+      const costRatio = num(line.unit_cost) > 0 && currentCost > 0 ? num(line.unit_cost) / currentCost : null;
+
       const problems: string[] = [];
       if (ingredientState === "deleted") {
-        problems.push(
-          `Ingredient record ${line.ingredient_id} no longer exists (deleted). The line can no longer be repriced or deducted from stock.`
-        );
+        const stockNote = stock
+          ? ` Production still deducts it from stock item "${stock.description ?? stock.id}" (${num(stock.qty_on_hand)} ${stock.unit ?? ""} on hand), but its cost can no longer be repriced from the ingredient master.`
+          : stockLoaded
+            ? " No stock item carries it either, so production cannot deduct it from stock."
+            : " The line can no longer be repriced from the ingredient master.";
+        const relinkNote = relink
+          ? ` A current ingredient with the same name exists ("${relink.ingredient_name}", ${relink.id}) — relink the line to it.`
+          : "";
+        problems.push(`Ingredient record ${line.ingredient_id} no longer exists (deleted).${stockNote}${relinkNote}`);
       } else if (ingredientState === "sub-bom-deleted") {
         problems.push(`Sub-BOM ${line.child_bom_id} no longer exists.`);
       } else if (ingredientState === "blank") {
@@ -558,6 +677,16 @@ export function buildBomCompletenessReport(input: BomCompletenessInput): BomComp
       if (zeroQuantity) problems.push("Required quantity is zero.");
       if (missing && !lineOwnCost) problems.push("Line carries no cost of its own, so the missing component cannot be costed.");
       else if (!lineHasCost) problems.push("Component cost is zero (acceptable for items like water; confirm it is intended).");
+      if (unitMismatch) {
+        problems.push(
+          `Line is measured in "${lineUnit}" but its stock item is counted in "${stock?.unit}". Production deducts the line quantity as "${stock?.unit}" — there is no conversion.`
+        );
+      }
+      if (costRatio !== null && (costRatio > LINE_COST_DIVERGENCE_FACTOR || costRatio < 1 / LINE_COST_DIVERGENCE_FACTOR)) {
+        problems.push(
+          `Line unit cost ${num(line.unit_cost).toFixed(4)} per ${lineUnit ?? "unit"} is ${costRatio >= 1 ? costRatio.toFixed(1) : (1 / costRatio).toFixed(1)}× ${costRatio >= 1 ? "above" : "below"} the current cost ${currentCost.toFixed(4)} per ${stock?.unit ?? ingredient?.recipe_unit ?? "unit"} — probably a pack price against a unit quantity (or the reverse).`
+        );
+      }
 
       lineDetails.push({
         lineId: String(line.id),
@@ -567,22 +696,39 @@ export function buildBomCompletenessReport(input: BomCompletenessInput): BomComp
         ingredientName: ingredient?.ingredient_name ?? null,
         childBomId: line.child_bom_id ? String(line.child_bom_id) : null,
         quantity: num(line.quantity),
-        unit: line.unit?.trim() || ingredient?.recipe_unit?.trim() || null,
+        unit: lineUnit,
         unitCost: num(line.unit_cost),
         lineCost: num(line.line_cost) || num(line.quantity) * num(line.unit_cost),
         ingredientState,
         costState: lineOwnCost ? "costed" : ingredientHasCost ? "ingredient-cost-only" : "zero",
         zeroQuantity,
+        stockItemId: stock ? String(stock.id) : null,
+        stockItemName: stock?.description ?? null,
+        stockItemUnit: stock?.unit ?? null,
+        stockOnHand: stock ? num(stock.qty_on_hand) : null,
+        relinkCandidate: relink ? { id: String(relink.id), name: relink.ingredient_name } : null,
+        unitMismatch,
+        costRatio,
         problems,
       });
     }
 
+    /*
+     * A BOM's lines describe ONE BATCH, which yields yield_qty finished units.
+     * The product cost is per unit, so the comparable BOM figure is the batch
+     * cost divided by the yield. (Creamy Spinach and Feta 280g: 16 lines total
+     * 2,995.05 for a batch of 266 = 11.2596 per unit, against a product cost of
+     * 11.26 — not 2,995.05 against 11.26.)
+     */
+    const bomYieldQty = bom && num(bom.yield_qty) > 0 ? num(bom.yield_qty) : 1;
     const derivedLineCost = lines.reduce(
       (sum, l) => sum + (num(l.line_cost) || num(l.quantity) * num(l.unit_cost)),
       0
     );
-    const statedBomCost = bom ? num(bom.total_cost) || num(bom.cost_per_unit) : 0;
-    const bomCost = bom ? (derivedLineCost > 0 ? derivedLineCost : statedBomCost > 0 ? statedBomCost : null) : null;
+    /* cost_per_unit is per unit; total_cost is per batch. */
+    const statedBomCost = bom ? num(bom.cost_per_unit) || num(bom.total_cost) / bomYieldQty : 0;
+    const bomBatchCost = bom ? (derivedLineCost > 0 ? derivedLineCost : statedBomCost > 0 ? statedBomCost * bomYieldQty : null) : null;
+    const bomCost = bomBatchCost !== null ? bomBatchCost / bomYieldQty : null;
 
     let bomStatus: BomStatus;
     if (!bom) {
@@ -649,7 +795,7 @@ export function buildBomCompletenessReport(input: BomCompletenessInput): BomComp
         Math.abs(costVariancePct) >= VARIANCE_PCT_THRESHOLD
       ) {
         issues.push(
-          `BOM (ingredients only) ${bomCost.toFixed(2)} vs finished-good cost ${productCost.toFixed(2)} — a ${Math.abs(costVariance).toFixed(2)} per-unit difference covering packaging and overhead. Expected, not an error.`
+          `BOM (ingredients only) ${bomCost.toFixed(2)} per unit${bomYieldQty !== 1 ? ` (batch ${bomBatchCost!.toFixed(2)} / yield ${bomYieldQty})` : ""} vs finished-good cost ${productCost.toFixed(2)} — a ${Math.abs(costVariance).toFixed(2)} per-unit difference. Usually packaging and overhead held on the product only; confirm if it is large.`
         );
       }
     }
@@ -703,9 +849,20 @@ export function buildBomCompletenessReport(input: BomCompletenessInput): BomComp
     const bomIsDraft = !!bom && key(bom.status) === "draft";
     const bomIsArchived = !!bom && isArchivedBom(bom);
 
-    notes.forEach((note, i) => {
+    notes.forEach((noteText, i) => {
+      let note = noteText;
       const code = noteCodes[i];
       if (!code) return;
+      if (code === "LINKED_TO_OTHER_PRODUCT" && product.linked_bom_id) {
+        /* Say when the product's own cost was simply copied from that other product's BOM. */
+        const linked = bomById.get(String(product.linked_bom_id));
+        const linkedUnit = linked
+          ? num(linked.cost_per_unit) || num(linked.total_cost) / (num(linked.yield_qty) > 0 ? num(linked.yield_qty) : 1)
+          : 0;
+        if (linkedUnit > 0 && productCost > 0 && Math.abs(linkedUnit - productCost) < 0.005) {
+          note += ` The product's cost (${productCost.toFixed(2)}) is that BOM's cost, so it is not this product's own cost.`;
+        }
+      }
       const correction =
         code === "ONLY_ARCHIVED_BOM"
           ? "Restore the archived BOM to Approved, or build a new BOM for this finished good."
@@ -724,7 +881,7 @@ export function buildBomCompletenessReport(input: BomCompletenessInput): BomComp
         "EMPTY_BOM",
         true,
         statedBomCost > 0
-          ? `BOM ${bomLabel} has no component lines, yet carries a stated cost of ${statedBomCost.toFixed(2)} that cannot be substantiated.`
+          ? `BOM ${bomLabel} has no component lines, yet carries a stated cost of ${statedBomCost.toFixed(2)} per unit that cannot be substantiated.`
           : `BOM ${bomLabel} has no component lines.`,
         "Add the ingredient lines, with quantities and units, to this BOM."
       );
@@ -736,9 +893,14 @@ export function buildBomCompletenessReport(input: BomCompletenessInput): BomComp
         "DELETED_INGREDIENT",
         bomStatus === "MISSING COMPONENT",
         `${deleted.length} line(s) of BOM ${bomLabel} reference a deleted ingredient record: ${deleted
-          .map((l) => `${l.lineName} (ingredient ${l.ingredientId}, ${l.quantity} ${l.unit ?? "no unit"})`)
+          .map(
+            (l) =>
+              `${l.lineName} (ingredient ${l.ingredientId}, ${l.quantity} ${l.unit ?? "no unit"}; ${
+                l.stockItemId ? `still deducted from stock item "${l.stockItemName}"` : stockLoaded ? "no stock item — not deducted" : "stock not checked"
+              }${l.relinkCandidate ? `; relink to current "${l.relinkCandidate.name}" ${l.relinkCandidate.id}` : "; no current ingredient of that name"})`
+          )
           .join("; ")}.`,
-        "Open the BOM and relink each listed line to a current ingredient record. The line's own quantity and cost are kept until you do.",
+        "Open the BOM and relink each listed line to a current ingredient record (the named one where given). The line's own quantity and cost are kept until you do.",
         deleted.map((l) => l.lineId)
       );
     }
@@ -814,6 +976,37 @@ export function buildBomCompletenessReport(input: BomCompletenessInput): BomComp
         unlinked.map((l) => l.lineId)
       );
     }
+    /*
+     * Unit and pack-cost checks. Informational only — they never change the
+     * classification, because the BOM is structurally complete; they say where
+     * production consumption or the BOM cost is probably wrong in the data.
+     */
+    const unitMismatched = lineDetails.filter((l) => l.unitMismatch);
+    if (unitMismatched.length) {
+      push(
+        "UNIT_MISMATCH",
+        false,
+        `${unitMismatched.length} line(s) are measured in a different unit from their stock item, and production applies no conversion: ${unitMismatched
+          .map((l) => `${l.lineName} (${l.quantity} ${l.unit} on the BOM; stock counted in ${l.stockItemUnit})`)
+          .join("; ")}.`,
+        "Express each line quantity in the stock item's unit, or correct the stock item's unit.",
+        unitMismatched.map((l) => l.lineId)
+      );
+    }
+    const costDiverging = lineDetails.filter(
+      (l) => l.costRatio !== null && (l.costRatio > LINE_COST_DIVERGENCE_FACTOR || l.costRatio < 1 / LINE_COST_DIVERGENCE_FACTOR)
+    );
+    if (costDiverging.length) {
+      push(
+        "COST_DIVERGES",
+        false,
+        `${costDiverging.length} line(s) carry a unit cost more than ${LINE_COST_DIVERGENCE_FACTOR}× away from the item's current cost — probably a pack price against a unit quantity, or the reverse: ${costDiverging
+          .map((l) => `${l.lineName} (${l.unitCost.toFixed(4)} per ${l.unit ?? "unit"}, ${l.costRatio!.toFixed(2)}× current)`)
+          .join("; ")}.`,
+        "Check each line's unit and unit cost against how the item is bought and counted; correct the line or the item, never both to force agreement.",
+        costDiverging.map((l) => l.lineId)
+      );
+    }
     if (soldWithoutUsableBom) {
       push(
         "SOLD_WITHOUT_USABLE_BOM",
@@ -849,6 +1042,8 @@ export function buildBomCompletenessReport(input: BomCompletenessInput): BomComp
       invalidComponents,
       unlinkedComponents,
       zeroCostComponents,
+      bomYieldQty,
+      bomBatchCost,
       bomCost,
       costVariance,
       costVariancePct,
@@ -1052,15 +1247,17 @@ async function loadAll<T>(
   return out;
 }
 
-export async function getBomCompletenessReport(
-  supabase: SupabaseClient,
-  companyId: string,
-  filters: { from?: string; to?: string } = {}
-): Promise<BomCompletenessReport> {
-  const from = filters.from?.trim() || null;
-  const to = filters.to?.trim() || null;
+/** Everything the BOM classification needs, read company-scoped and paginated. */
+export type BomMasterData = {
+  products: ProductRow[];
+  boms: BomRow[];
+  bomLines: BomLineRow[];
+  ingredients: IngredientRow[];
+  stockItems: StockItemRow[];
+};
 
-  const [products, boms, bomLines, ingredients] = await Promise.all([
+export async function loadBomMasterData(supabase: SupabaseClient, companyId: string): Promise<BomMasterData> {
+  const [products, boms, bomLines, ingredients, stockItems] = await Promise.all([
     loadAll<ProductRow>(
       supabase,
       "vyron_cost_products",
@@ -1076,7 +1273,7 @@ export async function getBomCompletenessReport(
     loadAll<BomLineRow>(
       supabase,
       "vyron_cost_bom_lines",
-      "id, bom_id, ingredient_id, child_bom_id, line_name, line_type, quantity, unit, unit_cost, line_cost",
+      "id, bom_id, ingredient_id, child_bom_id, line_name, line_type, quantity, unit, unit_cost, line_cost, wastage_percent",
       companyId
     ),
     loadAll<IngredientRow>(
@@ -1085,7 +1282,44 @@ export async function getBomCompletenessReport(
       "id, ingredient_name, purchase_cost, true_unit_cost, recipe_unit",
       companyId
     ),
+    // Optional: the stock items production deducts BOM lines from. A failure
+    // only switches the stock/unit/pack-cost checks off; it never fails the report.
+    loadAll<StockItemRow>(
+      supabase,
+      "vyron_cost_stock_items",
+      "id, entity_id, entity_type, description, unit, current_cost, average_cost, qty_on_hand, is_active",
+      companyId
+    ).catch(() => [] as StockItemRow[]),
   ]);
+  return { products, boms, bomLines, ingredients, stockItems };
+}
+
+/**
+ * The BOM each in-use finished good resolves to, classified exactly as the BOM
+ * Completeness report classifies it (active overrides applied), without the
+ * sales read. Production planning uses this so a plan, a job card and the report
+ * can never disagree about which BOM a product is made from.
+ */
+export async function getBomStatusByProduct(
+  supabase: SupabaseClient,
+  companyId: string
+): Promise<{ rows: Map<string, BomCompletenessRow>; master: BomMasterData }> {
+  const master = await loadBomMasterData(supabase, companyId);
+  const report = buildBomCompletenessReport({ ...master, sales: [] });
+  const overrides = await loadActiveBomOverrides(supabase, companyId);
+  const applied = applyBomCompletenessOverrides(report, overrides ?? []);
+  return { rows: new Map(applied.rows.map((r) => [r.productId, r])), master };
+}
+
+export async function getBomCompletenessReport(
+  supabase: SupabaseClient,
+  companyId: string,
+  filters: { from?: string; to?: string } = {}
+): Promise<BomCompletenessReport> {
+  const from = filters.from?.trim() || null;
+  const to = filters.to?.trim() || null;
+
+  const { products, boms, bomLines, ingredients, stockItems } = await loadBomMasterData(supabase, companyId);
 
   /* ---------------------------------------------------------------- sales */
   // Sales are read only for THIS company's invoices, then lines are restricted
@@ -1151,7 +1385,7 @@ export async function getBomCompletenessReport(
     // A missing mapping table must not fail the report; the column simply shows "—".
   }
 
-  const report = buildBomCompletenessReport({ products, boms, bomLines, ingredients, sales, productCodes, from, to });
+  const report = buildBomCompletenessReport({ products, boms, bomLines, ingredients, stockItems, sales, productCodes, from, to });
   const overrides = await loadActiveBomOverrides(supabase, companyId);
   return {
     ...applyBomCompletenessOverrides(report, overrides ?? []),

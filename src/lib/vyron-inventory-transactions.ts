@@ -7,12 +7,6 @@ import {
   type LedgerMovementType,
   type StockEntityType,
 } from "@/lib/vyron-inventory";
-import {
-  buildIngredientRequirements,
-  enrichIngredientShortages,
-  getStoreProductionRunDetail,
-  type StoreProductionRunRow,
-} from "@/lib/vyron-store-production-planning";
 import type { StoreOrderRow } from "@/lib/vyron-store-orders";
 
 export const INVENTORY_TRANSACTION_TYPES = [
@@ -103,51 +97,6 @@ function ledgerMovementType(type: InventoryTransactionType): LedgerMovementType 
     default:
       return "Manual Correction";
   }
-}
-
-async function loadProductBomMap(supabase: SupabaseClient, companyId: string) {
-  const [{ data: products }, { data: boms }, { data: bomLines }] = await Promise.all([
-    supabase
-      .from("vyron_cost_products")
-      .select("id, product_name, linked_bom_id")
-      .eq("company_id", companyId),
-    supabase
-      .from("vyron_cost_boms")
-      .select("id, product_id, yield_qty, status")
-      .eq("company_id", companyId)
-      .neq("status", "Archived"),
-    supabase.from("vyron_cost_bom_lines").select("*").eq("company_id", companyId),
-  ]);
-
-  const bomById = new Map<string, Record<string, unknown>>();
-  const bomByProduct = new Map<string, Record<string, unknown>>();
-  for (const bom of boms || []) {
-    bomById.set(String(bom.id), bom as Record<string, unknown>);
-    if (bom.product_id) bomByProduct.set(String(bom.product_id), bom as Record<string, unknown>);
-  }
-
-  const linesByBom = new Map<string, Record<string, unknown>[]>();
-  for (const line of bomLines || []) {
-    const bomId = String(line.bom_id);
-    const bucket = linesByBom.get(bomId) || [];
-    bucket.push(line as Record<string, unknown>);
-    linesByBom.set(bomId, bucket);
-  }
-
-  const productBom = new Map<string, { bom: Record<string, unknown>; lines: Record<string, unknown>[] }>();
-  for (const product of products || []) {
-    const productId = String(product.id);
-    const linkedBomId = product.linked_bom_id ? String(product.linked_bom_id) : "";
-    const bom =
-      (linkedBomId ? bomById.get(linkedBomId) : undefined) || bomByProduct.get(productId);
-    if (!bom) continue;
-    productBom.set(productId, {
-      bom,
-      lines: linesByBom.get(String(bom.id)) || [],
-    });
-  }
-
-  return productBom;
 }
 
 export async function nextInventoryTransactionNumber(
@@ -622,109 +571,17 @@ export async function postStoreOrderDispatchInventory(
   return transactions;
 }
 
-export async function completeStoreProductionRunInventory(
-  supabase: SupabaseClient,
-  companyId: string,
-  runId: string,
-  actor?: string
-): Promise<StoreProductionRunRow> {
-  if (await hasInventoryTransactionsForReference(supabase, companyId, "store_production_run", runId)) {
-    const existing = await getStoreProductionRunDetail(supabase, companyId, runId);
-    if (!existing) throw new Error("Production run not found.");
-    return existing;
-  }
-
-  const run = await getStoreProductionRunDetail(supabase, companyId, runId);
-  if (!run) throw new Error("Production run not found.");
-  if (run.status === "Completed") return run;
-  if (run.status !== "Released" && run.status !== "Planned") {
-    throw new Error(`Cannot complete production run from status ${run.status}.`);
-  }
-
-  const lines = (run.lines || []).map((line) => ({
-    product_id: line.product_id,
-    planned_qty: line.produced_qty > 0 ? line.produced_qty : line.planned_qty,
-  }));
-
-  const productBom = await loadProductBomMap(supabase, companyId);
-  const ingredientBase = buildIngredientRequirements(lines, productBom);
-  const requirements = await enrichIngredientShortages(supabase, companyId, ingredientBase);
-
-  for (const req of requirements) {
-    const qty = round4(req.required_qty);
-    if (qty <= 0) continue;
-
-    const { data: stock } = req.ingredient_id
-      ? await supabase
-          .from("vyron_cost_stock_items")
-          .select("id, average_cost, current_cost")
-          .eq("company_id", companyId)
-          .eq("entity_type", "ingredient")
-          .eq("entity_id", req.ingredient_id)
-          .maybeSingle()
-      : { data: null };
-
-    let stockItemId = stock?.id ? String(stock.id) : null;
-    const unitCost = round4(Number(stock?.average_cost || stock?.current_cost || 0));
-
-    if (!stockItemId && req.ingredient_id) {
-      const { data: ingredient } = await supabase
-        .from("vyron_cost_ingredients")
-        .select("ingredient_name, unit")
-        .eq("id", req.ingredient_id)
-        .eq("company_id", companyId)
-        .maybeSingle();
-      const created = await findOrCreateStockItem(supabase, companyId, {
-        entityType: "ingredient",
-        entityId: req.ingredient_id,
-        itemCode: `ING-${req.ingredient_id.slice(0, 8).toUpperCase()}`,
-        description: ingredient?.ingredient_name || req.ingredient_name,
-        unit: ingredient?.unit || req.unit,
-        currentCost: unitCost,
-      });
-      stockItemId = created.id;
-    }
-
-    if (!stockItemId) continue;
-
-    await postInventoryTransaction(supabase, {
-      companyId,
-      transactionType: "Consumption",
-      entityType: "ingredient",
-      entityId: req.ingredient_id,
-      stockItemId,
-      quantity: qty,
-      unitCost,
-      referenceType: "store_production_run",
-      referenceId: runId,
-      referenceLabel: run.run_number,
-      notes: `Production ${run.run_number}: ${req.ingredient_name}`,
-      createdBy: actor || "system",
-      allowNegative: true,
-    });
-  }
-
-  const now = new Date().toISOString();
-  const { error: runErr } = await supabase
-    .from("vyron_cost_store_production_runs")
-    .update({ status: "Completed", updated_at: now })
-    .eq("company_id", companyId)
-    .eq("id", runId);
-  if (runErr) throw new Error(runErr.message);
-
-  for (const line of run.lines || []) {
-    const produced = line.produced_qty > 0 ? line.produced_qty : line.planned_qty;
-    await supabase
-      .from("vyron_cost_store_production_run_lines")
-      .update({ produced_qty: produced, updated_at: now })
-      .eq("id", line.id)
-      .eq("company_id", companyId);
-  }
-
-  const detail = await getStoreProductionRunDetail(supabase, companyId, runId);
-  if (!detail) throw new Error("Production run not found after completion.");
-  return detail;
-}
+/**
+ * Completing a production-plan document ("store production run") used to post
+ * ingredient Consumption only: no finished-goods Receipt, produced quantity set
+ * to the planned quantity, negative stock allowed and no shortage check. Stock
+ * was consumed and nothing was produced. No such run was ever completed in
+ * production (all three are Draft). Plans are now turned into production runs
+ * (vyron_cost_production_runs), which capture actual output, rejects, wastage
+ * and downtime, and post both consumption and the finished-goods receipt.
+ */
+export const STORE_RUN_COMPLETION_RETIRED =
+  "A production plan is not completed here. Create production runs from the Production Plan and complete each run, so the actual output is entered and finished goods are received into stock.";
 
 export async function getInventoryTransactionDashboardStats(
   supabase: SupabaseClient,

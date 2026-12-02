@@ -12,6 +12,55 @@ import {
   updateContactRoles,
   upsertVyronContact,
 } from "@/lib/vyron-contact-master";
+import { WorkspaceAccessError } from "@/lib/vyron-workspace-access";
+import { bomLinkRejection } from "@/lib/vyron-bom-completeness";
+
+/**
+ * Refuse a product -> BOM link the BOM Completeness report would reject, so it
+ * can no longer be saved. Without this, the product form offered every BOM in
+ * the company and copied the chosen BOM's cost onto the product: on 2026-12-01
+ * serviettes, a bamboo boat and tomato sauce were saved on the Boerewors Sausage
+ * Roll BOM (R6.99) and three donut/pastry products on the Almond Croissant BOM
+ * (R10.60). Company scoped: a BOM of another tenant is "not found".
+ */
+export async function assertProductBomLinkAllowed(
+  supabase: SupabaseClient,
+  companyId: string,
+  product: { id: string | null; product_name: string },
+  bomId: string
+) {
+  const { data: bom, error } = await supabase
+    .from("vyron_cost_boms")
+    .select("id, bom_name, status, bom_purpose, product_id, finished_product_id")
+    .eq("id", bomId)
+    .eq("company_id", companyId)
+    .maybeSingle();
+  if (error) throw new Error(error.message);
+  if (!bom) {
+    // Legacy recipe ids are still accepted as links; anything else is unknown here.
+    const { data: recipe } = await supabase
+      .from("vyron_cost_recipes")
+      .select("id")
+      .eq("id", bomId)
+      .eq("company_id", companyId)
+      .maybeSingle();
+    if (recipe) return;
+    throw new WorkspaceAccessError("The chosen BOM was not found in this company.", 400);
+  }
+  const ownerId = bom.product_id || bom.finished_product_id;
+  let owner: { id: string; product_name: string; status: string | null; product_status: string | null } | null = null;
+  if (ownerId) {
+    const { data } = await supabase
+      .from("vyron_cost_products")
+      .select("id, product_name, status, product_status")
+      .eq("id", ownerId)
+      .eq("company_id", companyId)
+      .maybeSingle();
+    owner = data ?? null;
+  }
+  const reason = bomLinkRejection(bom, product, owner);
+  if (reason) throw new WorkspaceAccessError(`This BOM cannot be linked to "${product.product_name}": ${reason}`, 409);
+}
 
 export async function listSuppliers(supabase: SupabaseClient, companyId: string) {
   const data = await listSupplierContactsAsSuppliers(supabase, companyId);
@@ -321,6 +370,34 @@ export async function updateIngredient(
 }
 
 export async function deleteIngredient(supabase: SupabaseClient, companyId: string, ingredientId: string) {
+  /*
+   * An ingredient still used by a BOM line must not be deleted. There is no
+   * foreign key, so the delete used to succeed and leave the line pointing at
+   * nothing: 31 Handcrafted BOM lines on 22 finished goods were orphaned this way
+   * (reported as MISSING COMPONENT), and production kept deducting them from the
+   * old stock item while a same-name replacement ingredient sat unused.
+   */
+  const { data: usedBy, count, error: refError } = await supabase
+    .from("vyron_cost_bom_lines")
+    .select("bom_id", { count: "exact" })
+    .eq("company_id", companyId)
+    .eq("ingredient_id", ingredientId)
+    .limit(1000);
+  if (refError) throw new Error(refError.message);
+  if ((count ?? usedBy?.length ?? 0) > 0) {
+    const bomIds = [...new Set((usedBy || []).map((r) => String(r.bom_id)))];
+    const { data: boms } = await supabase
+      .from("vyron_cost_boms")
+      .select("bom_name")
+      .eq("company_id", companyId)
+      .in("id", bomIds.slice(0, 200));
+    const names = (boms || []).map((b) => String(b.bom_name || "Unnamed BOM")).sort();
+    const shown = names.slice(0, 8).join(", ") + (names.length > 8 ? ` and ${names.length - 8} more` : "");
+    throw new WorkspaceAccessError(
+      `This ingredient is used on ${count ?? usedBy?.length} BOM line(s) in ${bomIds.length} BOM(s) (${shown}). Replace it on those BOMs first; deleting it would leave those lines pointing at nothing.`,
+      409
+    );
+  }
   const { error } = await supabase
     .from("vyron_cost_ingredients")
     .delete()
@@ -650,6 +727,9 @@ export async function createProduct(
     financial_vat_tax_type?: string | null;
   }
 ) {
+  if (input.linked_bom_id) {
+    await assertProductBomLinkAllowed(supabase, companyId, { id: null, product_name: input.product_name.trim() }, String(input.linked_bom_id));
+  }
   const selling = Number(input.selling_price || 0);
   const cost = Number(input.total_cost || 0);
   const target = Number(input.target_gp || 0);
@@ -717,6 +797,23 @@ export async function updateProduct(
     patch.product_category = input.category;
   }
   if (input.linked_bom_id !== undefined) patch.linked_bom_id = input.linked_bom_id || null;
+  if (input.linked_bom_id) {
+    // Only a CHANGED link is checked, so an existing link never blocks an unrelated edit.
+    const { data: current } = await supabase
+      .from("vyron_cost_products")
+      .select("product_name, linked_bom_id")
+      .eq("id", productId)
+      .eq("company_id", companyId)
+      .maybeSingle();
+    if (String(current?.linked_bom_id || "") !== String(input.linked_bom_id)) {
+      await assertProductBomLinkAllowed(
+        supabase,
+        companyId,
+        { id: productId, product_name: String(input.product_name ?? current?.product_name ?? "").trim() },
+        String(input.linked_bom_id)
+      );
+    }
+  }
   if (input.selling_price !== undefined) patch.selling_price = Number(input.selling_price);
   if (input.total_cost !== undefined) patch.total_cost = Number(input.total_cost);
   if (input.target_gp !== undefined) patch.target_gp = Number(input.target_gp);

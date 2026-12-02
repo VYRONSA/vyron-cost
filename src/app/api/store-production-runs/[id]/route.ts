@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { memberDisplayName } from "@/lib/vyron-audit-actor";
 import { getStoreProductionRunDetail, nextStoreProductionStatuses, type StoreProductionStatus } from "@/lib/vyron-store-production-planning";
 import { writeInventoryAudit } from "@/lib/vyron-inventory";
-import { completeStoreProductionRunInventory } from "@/lib/vyron-inventory-transactions";
+import { STORE_RUN_COMPLETION_RETIRED } from "@/lib/vyron-inventory-transactions";
 import { getSupabaseAdmin, isSupabaseServiceRoleConfigured } from "@/lib/supabase-server";
 import { requireApiCompanyId } from "@/lib/vyron-api-workspace";
 import { requirePackageFeature, requireWorkspacePermission, workspaceAccessErrorResponse } from "@/lib/vyron-workspace-access";
@@ -47,13 +47,8 @@ export async function PATCH(request: NextRequest, context: RouteContext) {
     const { id } = await context.params;
 
     if (body.action === "complete") {
-      const run = await completeStoreProductionRunInventory(
-        supabase,
-        companyId,
-        id,
-        await memberDisplayName(supabase, session)
-      );
-      return NextResponse.json({ ok: true, run });
+      // Retired: it consumed stock without receiving finished goods. See STORE_RUN_COMPLETION_RETIRED.
+      return NextResponse.json({ ok: false, error: STORE_RUN_COMPLETION_RETIRED }, { status: 409 });
     }
 
     if (body.status || body.production_date) {

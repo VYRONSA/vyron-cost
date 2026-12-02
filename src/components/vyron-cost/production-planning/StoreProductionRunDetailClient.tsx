@@ -13,51 +13,27 @@ export default function StoreProductionRunDetailClient({ runId }: { runId: strin
   const [run, setRun] = useState<StoreProductionRunRow | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [completing, setCompleting] = useState(false);
-
-  async function loadRun() {
-    setLoading(true);
-    setError(null);
-    try {
-      const response = await fetch(`/api/store-production-runs/${runId}`);
-      const data = await response.json();
-      if (!data.ok || !data.run) {
-        setError(data.error || "Production run not found.");
-        return;
-      }
-      setRun(data.run as StoreProductionRunRow);
-    } catch {
-      setError("Production run not found.");
-    } finally {
-      setLoading(false);
-    }
-  }
 
   useEffect(() => {
-    void loadRun();
-  }, [runId]);
-
-  async function completeRun() {
-    setCompleting(true);
-    setError(null);
-    try {
-      const response = await fetch(`/api/store-production-runs/${runId}`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action: "complete", completed_by: "user" }),
+    // State is set only from the promise callbacks, never synchronously in the effect body.
+    let cancelled = false;
+    fetch(`/api/store-production-runs/${runId}`)
+      .then((response) => response.json())
+      .then((data) => {
+        if (cancelled) return;
+        if (!data.ok || !data.run) setError(data.error || "Production run not found.");
+        else setRun(data.run as StoreProductionRunRow);
+      })
+      .catch(() => {
+        if (!cancelled) setError("Production run not found.");
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
       });
-      const data = await response.json();
-      if (!data.ok) {
-        setError(data.error || "Failed to complete production run.");
-        return;
-      }
-      setRun(data.run as StoreProductionRunRow);
-    } catch {
-      setError("Failed to complete production run.");
-    } finally {
-      setCompleting(false);
-    }
-  }
+    return () => {
+      cancelled = true;
+    };
+  }, [runId]);
 
   return (
     <VyronPremiumPageShell
@@ -69,16 +45,9 @@ export default function StoreProductionRunDetailClient({ runId }: { runId: strin
       }}
       actions={
         <div className="flex flex-wrap gap-2">
-          {run && run.status !== "Completed" && run.status !== "Cancelled" ? (
-            <button
-              type="button"
-              disabled={completing}
-              onClick={() => void completeRun()}
-              className="rounded-xl bg-[#1F4757] px-4 py-2.5 text-sm font-bold text-white disabled:opacity-60"
-            >
-              {completing ? "Completing…" : "Complete Run"}
-            </button>
-          ) : null}
+          <Link href="/production-planning" className="rounded-xl bg-[#1F4757] px-4 py-2.5 text-sm font-bold text-white">
+            Create production runs from the plan
+          </Link>
           <Link href="/production-runs" className="rounded-xl border border-[#E2E8F0] px-4 py-2.5 text-sm font-bold text-[#334155]">
             Back to runs
           </Link>

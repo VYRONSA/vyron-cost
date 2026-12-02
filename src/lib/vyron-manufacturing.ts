@@ -637,8 +637,25 @@ export async function createProductionRun(
   if (!source) throw new Error("Recipe / BOM not found.");
 
   const yieldQty = Math.max(0.0001, Number(source.bom.yield_qty || 1));
-  const multiplier = input.batch_multiplier ?? (input.planned_qty ? input.planned_qty / yieldQty : 1);
-  const plannedQty = roundQty(input.planned_qty ?? yieldQty * multiplier);
+  /*
+   * Ingredients are scaled by the multiplier, output by planned_qty, so the two
+   * must describe the same run. The new-run form always sent its multiplier
+   * (default 1) beside a typed planned quantity, and the multiplier won: 100
+   * planned on a yield-1 BOM was costed and consumed as ONE unit. A planned
+   * quantity now sets the multiplier; a multiplier that contradicts it is
+   * refused rather than one of them being silently ignored.
+   */
+  const plannedInput = input.planned_qty != null && Number(input.planned_qty) > 0 ? Number(input.planned_qty) : null;
+  if (plannedInput !== null && input.batch_multiplier != null) {
+    const implied = Number(input.batch_multiplier) * yieldQty;
+    if (Math.abs(implied - plannedInput) > 1e-6 * Math.max(1, plannedInput)) {
+      throw new Error(
+        `Planned quantity ${plannedInput} does not match ${input.batch_multiplier} batch(es) of ${yieldQty}. Enter the planned quantity or the batches, not both.`
+      );
+    }
+  }
+  const multiplier = plannedInput !== null ? plannedInput / yieldQty : Number(input.batch_multiplier ?? 1) || 1;
+  const plannedQty = roundQty(plannedInput ?? yieldQty * multiplier);
 
   /*
    * A line standing for another BOM is expanded into what that BOM is made of.
@@ -1714,11 +1731,20 @@ export async function getManufacturingExecutiveStats(supabase: SupabaseClient, c
 export async function listBomsForProduction(supabase: SupabaseClient, companyId = VYRON_DEFAULT_TENANT_ID) {
   const { data: boms } = await supabase
     .from("vyron_cost_boms")
-    .select("id, bom_name, yield_qty, yield_unit, total_cost, cost_per_unit, status, product_id")
+    .select("id, bom_name, yield_qty, yield_unit, total_cost, cost_per_unit, status, product_id, bom_purpose")
     .eq("company_id", companyId)
     .order("bom_name");
 
-  if (boms?.length) return boms;
+  /*
+   * Archived BOMs are not current recipes, and a Sub-BOM has no finished product,
+   * so a run of one can never be completed (completion refuses output with no
+   * product). Neither is offered for a production run.
+   */
+  const usable = (boms || []).filter(
+    (b) => String(b.status || "").trim().toLowerCase() !== "archived" && String(b.bom_purpose || "").trim().toLowerCase() !== "sub-bom"
+  );
+  if (usable.length) return usable;
+  if (boms?.length) return [];
 
   const { data: recipes } = await supabase
     .from("vyron_cost_recipes")

@@ -1,6 +1,13 @@
 import { randomUUID } from "crypto";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { loadProductUnitCosts } from "@/lib/vyron-store-order-commercial";
+import {
+  getBomStatusByProduct,
+  type BomCompletenessRow,
+  type BomLineRow,
+  type BomMasterData,
+  type BomRow,
+} from "@/lib/vyron-bom-completeness";
 
 export const STORE_PRODUCTION_STATUSES = [
   "Draft",
@@ -25,8 +32,14 @@ export type StoreContribution = {
   source?: "store_order" | "customer_order";
 };
 
-/** Optional filter on the store orders' required date (YYYY-MM-DD, inclusive). */
-export type DemandDateFilter = { requiredFrom?: string | null; requiredTo?: string | null };
+/**
+ * Optional filter on the store orders' required date (YYYY-MM-DD, inclusive).
+ * includeAwaitingApproval adds customer sales orders still Awaiting Approval,
+ * labelled as such: a client that approves, picks and invoices in one sitting
+ * (Handcrafted: median 1.2 minutes from approval to invoice) otherwise never has
+ * an order in Approved/Picking long enough to plan production from it.
+ */
+export type DemandDateFilter = { requiredFrom?: string | null; requiredTo?: string | null; includeAwaitingApproval?: boolean };
 
 export type ConsolidatedDemandRow = {
   product_id: string;
@@ -40,6 +53,24 @@ export type ConsolidatedDemandRow = {
   required_date?: string | null;
   /** Number of store orders contributing. */
   order_count?: number;
+  /**
+   * The BOM the product is made from, resolved exactly as the BOM Completeness
+   * report and job cards resolve it. Null when the product has no usable BOM.
+   */
+  bom_id?: string | null;
+  bom_name?: string | null;
+  /** BOM Completeness status (COMPLETE, MISSING COMPONENT, NO BOM ...). */
+  bom_status?: string | null;
+  /** VERIFIED_COMPLETE / INCOMPLETE / OVERRIDDEN. An override never hides bom_status. */
+  bom_classification?: string | null;
+  /** True when a production run can be built from the BOM. */
+  bom_usable?: boolean;
+  /** Why the BOM is not COMPLETE; null when it is. */
+  bom_reason?: string | null;
+  /** Quantity already in open production runs (Planned / Approved / In Production / Completing). */
+  open_run_qty?: number;
+  /** Finished-goods stock on hand: shown for the planner, not netted automatically. */
+  fg_on_hand?: number | null;
 };
 
 export type IngredientRequirementRow = {
@@ -115,49 +146,141 @@ function mapRunLine(row: Record<string, unknown>): StoreProductionRunLineRow {
   };
 }
 
-async function loadProductBomMap(supabase: SupabaseClient, companyId: string) {
-  const [{ data: products }, { data: boms }, { data: bomLines }] = await Promise.all([
-    supabase
-      .from("vyron_cost_products")
-      .select("id, product_name, linked_bom_id")
-      .eq("company_id", companyId),
-    supabase
-      .from("vyron_cost_boms")
-      .select("id, product_id, yield_qty, status")
-      .eq("company_id", companyId)
-      .neq("status", "Archived"),
-    supabase.from("vyron_cost_bom_lines").select("*").eq("company_id", companyId),
-  ]);
+export type ProductBomPack = { bom: Record<string, unknown>; lines: Record<string, unknown>[] };
 
-  const bomById = new Map<string, Record<string, unknown>>();
-  const bomByProduct = new Map<string, Record<string, unknown>>();
-  for (const bom of boms || []) {
-    bomById.set(String(bom.id), bom as Record<string, unknown>);
-    if (bom.product_id) bomByProduct.set(String(bom.product_id), bom as Record<string, unknown>);
+/**
+ * Product -> BOM for planning, built from the BOM Completeness resolution so
+ * planning, job cards and the report always agree on the BOM. It replaces a
+ * local resolver that (a) let a product's linked_bom_id win even when that BOM
+ * belongs to a different product (serviettes planned from the Boerewors Sausage
+ * Roll recipe), (b) accepted Sub-BOMs and Drafts ahead of the approved BOM, and
+ * (c) read BOM lines without pagination (Handcrafted holds 919, 81 below the
+ * 1,000-row cap that would silently drop the rest).
+ *
+ * Only usable BOMs are returned. A Sub-BOM line is expanded one level into the
+ * Sub-BOM's own lines, scaled by the parent quantity over the Sub-BOM yield, so
+ * its ingredients are planned instead of silently dropped.
+ */
+export function buildProductBomMap(
+  rows: Map<string, BomCompletenessRow>,
+  master: Pick<BomMasterData, "boms" | "bomLines">
+): Map<string, ProductBomPack> {
+  const bomById = new Map<string, BomRow>(master.boms.map((b) => [String(b.id), b]));
+  const linesByBom = new Map<string, BomLineRow[]>();
+  for (const line of master.bomLines) {
+    const list = linesByBom.get(String(line.bom_id)) || [];
+    list.push(line);
+    linesByBom.set(String(line.bom_id), list);
   }
-
-  const linesByBom = new Map<string, Record<string, unknown>[]>();
-  for (const line of bomLines || []) {
-    const bomId = String(line.bom_id);
-    const bucket = linesByBom.get(bomId) || [];
-    bucket.push(line as Record<string, unknown>);
-    linesByBom.set(bomId, bucket);
-  }
-
-  const productBom = new Map<string, { bom: Record<string, unknown>; lines: Record<string, unknown>[] }>();
-  for (const product of products || []) {
-    const productId = String(product.id);
-    const linkedBomId = product.linked_bom_id ? String(product.linked_bom_id) : "";
-    const bom =
-      (linkedBomId ? bomById.get(linkedBomId) : undefined) || bomByProduct.get(productId);
+  const productBom = new Map<string, ProductBomPack>();
+  for (const [productId, row] of rows) {
+    if (!row.bomId || !row.usableBom) continue;
+    const bom = bomById.get(row.bomId);
     if (!bom) continue;
-    productBom.set(productId, {
-      bom,
-      lines: linesByBom.get(String(bom.id)) || [],
-    });
+    const lines: Record<string, unknown>[] = [];
+    for (const line of linesByBom.get(row.bomId) || []) {
+      const child = line.child_bom_id ? bomById.get(String(line.child_bom_id)) : undefined;
+      if (child) {
+        const childYield = Number(child.yield_qty) > 0 ? Number(child.yield_qty) : 1;
+        for (const cl of linesByBom.get(String(child.id)) || []) {
+          lines.push({
+            ...cl,
+            line_name: `${cl.line_name} (via ${child.bom_name ?? "Sub-BOM"})`,
+            quantity: (Number(line.quantity || 0) * Number(cl.quantity || 0)) / childYield,
+          });
+        }
+        continue;
+      }
+      lines.push(line as unknown as Record<string, unknown>);
+    }
+    productBom.set(productId, { bom: bom as unknown as Record<string, unknown>, lines });
   }
-
   return productBom;
+}
+
+export const OPEN_PRODUCTION_RUN_STATUSES = ["Planned", "Approved", "In Production", "Completing"] as const;
+
+/** Planned quantity per product in production runs not yet completed or cancelled. Paginated. */
+async function loadOpenRunQuantities(supabase: SupabaseClient, companyId: string) {
+  const byProduct = new Map<string, number>();
+  for (let from = 0; ; from += 1000) {
+    const { data, error } = await supabase
+      .from("vyron_cost_production_runs")
+      .select("id, product_id, planned_qty")
+      .eq("company_id", companyId)
+      .in("status", [...OPEN_PRODUCTION_RUN_STATUSES])
+      .order("id", { ascending: true })
+      .range(from, from + 999);
+    if (error) throw new Error(`vyron_cost_production_runs: ${error.message}`);
+    for (const r of data || []) {
+      if (!r.product_id) continue;
+      byProduct.set(String(r.product_id), round4((byProduct.get(String(r.product_id)) || 0) + Number(r.planned_qty || 0)));
+    }
+    if (!data || data.length < 1000) break;
+  }
+  return byProduct;
+}
+
+/** Finished-goods stock on hand per product. Paginated. */
+async function loadFinishedGoodsOnHand(supabase: SupabaseClient, companyId: string) {
+  const byProduct = new Map<string, number>();
+  for (let from = 0; ; from += 1000) {
+    const { data, error } = await supabase
+      .from("vyron_cost_stock_items")
+      .select("id, entity_id, qty_on_hand")
+      .eq("company_id", companyId)
+      .eq("entity_type", "finished_goods")
+      .order("id", { ascending: true })
+      .range(from, from + 999);
+    if (error) throw new Error(`vyron_cost_stock_items: ${error.message}`);
+    for (const r of data || []) if (r.entity_id) byProduct.set(String(r.entity_id), Number(r.qty_on_hand || 0));
+    if (!data || data.length < 1000) break;
+  }
+  return byProduct;
+}
+
+/**
+ * Net demand against what is already being produced, and attach the BOM
+ * status. Pure. planned_qty = required - already in open runs (never below 0),
+ * so the same orders cannot be planned twice: on 2026-11-11 three identical
+ * plans were created from the same demand within four minutes.
+ * Finished-goods stock is shown, not netted: whether stock on hand is free for
+ * this demand is the planner's decision.
+ */
+export function applyPlanningContext(
+  demand: ConsolidatedDemandRow[],
+  bomRows: Map<string, BomCompletenessRow>,
+  openRunQty: Map<string, number>,
+  fgOnHand: Map<string, number>
+): ConsolidatedDemandRow[] {
+  return demand.map((row) => {
+    const bom = bomRows.get(row.product_id);
+    const open = openRunQty.get(row.product_id) || 0;
+    const planned = round4(Math.max(0, row.required_qty - open));
+    return {
+      ...row,
+      open_run_qty: open,
+      fg_on_hand: fgOnHand.has(row.product_id) ? fgOnHand.get(row.product_id)! : null,
+      planned_qty: planned,
+      total_cost: round2(planned * row.unit_cost),
+      bom_id: bom?.usableBom ? bom.bomId : null,
+      bom_name: bom?.bomName ?? null,
+      bom_status: bom ? bom.bomStatus : "PRODUCT NOT ACTIVE",
+      bom_classification: bom?.classification ?? null,
+      bom_usable: !!bom?.usableBom,
+      bom_reason: !bom
+        ? "The product is archived or not an active finished good."
+        : bom.bomStatus === "COMPLETE"
+          ? null
+          : bom.classificationReason,
+    };
+  });
+}
+
+/** The planning BOM map for a company (see buildProductBomMap). */
+export async function loadProductBomMap(supabase: SupabaseClient, companyId: string) {
+  const { rows, master } = await getBomStatusByProduct(supabase, companyId);
+  return buildProductBomMap(rows, master);
 }
 
 export async function consolidateStoreOrderDemand(
@@ -287,13 +410,15 @@ async function loadStoreOrderDemandLines(supabase: SupabaseClient, companyId: st
  * is the order's requested delivery date. Lines with no product cannot be produced and are left out.
  */
 export const CUSTOMER_ORDER_DEMAND_STATUSES = ["Approved", "Picking"] as const;
+/** Submitted but not yet approved: planned only when the planner asks for it. */
+export const CUSTOMER_ORDER_AWAITING_APPROVAL = "Awaiting Approval";
 
 async function loadCustomerSalesOrderDemandLines(supabase: SupabaseClient, companyId: string, dates: DemandDateFilter): Promise<DemandLine[]> {
   let orderQuery = supabase
     .from("vyron_customer_sales_orders")
-    .select("id, order_number, customer_id, customer_name, requested_delivery_date")
+    .select("id, order_number, customer_id, customer_name, requested_delivery_date, status")
     .eq("company_id", companyId)
-    .in("status", [...CUSTOMER_ORDER_DEMAND_STATUSES]);
+    .in("status", dates.includeAwaitingApproval ? [...CUSTOMER_ORDER_DEMAND_STATUSES, CUSTOMER_ORDER_AWAITING_APPROVAL] : [...CUSTOMER_ORDER_DEMAND_STATUSES]);
   if (dates.requiredFrom) orderQuery = orderQuery.gte("requested_delivery_date", dates.requiredFrom);
   if (dates.requiredTo) orderQuery = orderQuery.lte("requested_delivery_date", dates.requiredTo);
   const { data: orders, error } = await orderQuery;
@@ -302,10 +427,12 @@ async function loadCustomerSalesOrderDemandLines(supabase: SupabaseClient, compa
 
   const orderMeta = new Map<string, DemandLine["contributor"]>();
   for (const order of orders) {
+    const awaiting = order.status === CUSTOMER_ORDER_AWAITING_APPROVAL;
     orderMeta.set(String(order.id), {
-      store_id: `customer:${order.customer_id || order.customer_name || order.id}`,
+      // Unapproved demand is kept apart from approved demand for the same customer, and labelled.
+      store_id: `customer:${order.customer_id || order.customer_name || order.id}${awaiting ? ":awaiting" : ""}`,
       store_code: "Customer",
-      store_name: String(order.customer_name || "Customer"),
+      store_name: `${String(order.customer_name || "Customer")}${awaiting ? " (awaiting approval)" : ""}`,
       quantity: 0,
       required_date: order.requested_delivery_date ? String(order.requested_delivery_date).slice(0, 10) : null,
       source: "customer_order",
@@ -344,14 +471,16 @@ export function buildIngredientRequirements(
   for (const row of demand) {
     const bomPack = productBom.get(row.product_id);
     if (!bomPack) continue;
-    const yieldQty = Math.max(1, Number(bomPack.bom.yield_qty || 1));
+    const yieldQty = Number(bomPack.bom.yield_qty) > 0 ? Number(bomPack.bom.yield_qty) : 1;
     const scale = Number(row.planned_qty || 0) / yieldQty;
 
     for (const line of bomPack.lines) {
       // Same casing trap as the manufacturing path: the data holds both
       // "Ingredient" and "ingredient", so compare case-insensitively.
+      // Production consumes ingredient and packaging lines and nothing else
+      // (vyron-manufacturing isConsumableLineType); plan exactly that.
       const lineType = String(line.line_type || "Ingredient").trim().toLowerCase();
-      if (lineType !== "ingredient" && !line.ingredient_id) continue;
+      if (lineType !== "ingredient" && lineType !== "packaging") continue;
 
       const key = line.ingredient_id ? String(line.ingredient_id) : String(line.line_name);
       const lineRequired = round4(
@@ -371,28 +500,44 @@ export function buildIngredientRequirements(
   return [...totals.values()];
 }
 
+/**
+ * Availability is read from the stock item production would deduct from:
+ * entity_id = ingredient id (any stock type, so packaging is found too), else a
+ * stock item whose description equals the line name (case-insensitive), which
+ * is how production resolves a text-only line. Previously only ingredient-type
+ * items were looked up by id, so every packaging line and every text-only line
+ * (248 on Handcrafted) showed its full requirement as a shortage.
+ */
 export async function enrichIngredientShortages(
   supabase: SupabaseClient,
   companyId: string,
   requirements: Omit<IngredientRequirementRow, "available_qty" | "shortfall" | "has_shortage">[]
 ): Promise<IngredientRequirementRow[]> {
-  const ingredientIds = requirements.map((row) => row.ingredient_id).filter(Boolean) as string[];
-  const { data: stockItems } = ingredientIds.length
-    ? await supabase
+  const byEntity = new Map<string, number>();
+  const byName = new Map<string, number>();
+  if (requirements.length) {
+    for (let from = 0; ; from += 1000) {
+      const { data, error } = await supabase
         .from("vyron_cost_stock_items")
-        .select("entity_id, qty_on_hand")
+        .select("id, entity_id, entity_type, description, qty_on_hand")
         .eq("company_id", companyId)
-        .eq("entity_type", "ingredient")
-        .in("entity_id", ingredientIds)
-    : { data: [] };
-
-  const stockByIngredient = new Map<string, number>();
-  for (const item of stockItems || []) {
-    if (item.entity_id) stockByIngredient.set(String(item.entity_id), Number(item.qty_on_hand || 0));
+        .order("id", { ascending: true })
+        .range(from, from + 999);
+      if (error) throw new Error(`vyron_cost_stock_items: ${error.message}`);
+      for (const item of data || []) {
+        if (item.entity_id) byEntity.set(String(item.entity_id), Number(item.qty_on_hand || 0));
+        const type = String(item.entity_type || "").toLowerCase();
+        const name = String(item.description || "").trim().toLowerCase();
+        if (name && (type === "ingredient" || type === "packaging") && !byName.has(name)) {
+          byName.set(name, Number(item.qty_on_hand || 0));
+        }
+      }
+      if (!data || data.length < 1000) break;
+    }
   }
-
   return requirements.map((row) => {
-    const available = row.ingredient_id ? stockByIngredient.get(row.ingredient_id) || 0 : 0;
+    const byId = row.ingredient_id ? byEntity.get(row.ingredient_id) : undefined;
+    const available = byId ?? byName.get(row.ingredient_name.trim().toLowerCase()) ?? 0;
     const shortfall = round4(Math.max(0, row.required_qty - available));
     return {
       ...row,
@@ -408,8 +553,14 @@ export async function getProductionPlanWithBom(
   companyId: string,
   dates: DemandDateFilter = {}
 ) {
-  const demand = await consolidateStoreOrderDemand(supabase, companyId, dates);
-  const productBom = await loadProductBomMap(supabase, companyId);
+  const [rawDemand, bomStatus, openRuns, fgOnHand] = await Promise.all([
+    consolidateStoreOrderDemand(supabase, companyId, dates),
+    getBomStatusByProduct(supabase, companyId),
+    loadOpenRunQuantities(supabase, companyId),
+    loadFinishedGoodsOnHand(supabase, companyId),
+  ]);
+  const demand = applyPlanningContext(rawDemand, bomStatus.rows, openRuns, fgOnHand);
+  const productBom = buildProductBomMap(bomStatus.rows, bomStatus.master);
   const ingredientBase = buildIngredientRequirements(
     demand.map((row) => ({ product_id: row.product_id, planned_qty: row.planned_qty })),
     productBom

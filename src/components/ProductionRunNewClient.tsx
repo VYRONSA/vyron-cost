@@ -61,7 +61,8 @@ export default function ProductionRunNewClient() {
       body: JSON.stringify({
         ...workspaceBody,
         bom_id: bomId,
-        batch_multiplier: Number(batchMultiplier) || 1,
+        // A typed planned quantity sets the batches itself; the batch count is sent only when it is the input.
+        batch_multiplier: plannedQty ? undefined : Number(batchMultiplier) || 1,
         planned_qty: plannedQty ? Number(plannedQty) : undefined,
         notes,
         labour: [{ hours: Number(labourHours), rate: Number(labourRate) }],

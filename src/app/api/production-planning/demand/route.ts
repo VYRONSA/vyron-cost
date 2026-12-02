@@ -23,7 +23,7 @@ export async function GET(request: Request) {
     }
     const params = new URL(request.url).searchParams;
     const isoDate = (v: string | null) => (v && /^\d{4}-\d{2}-\d{2}$/.test(v) ? v : null);
-    const plan = await getProductionPlanWithBom(supabase, companyId, { requiredFrom: isoDate(params.get("from")), requiredTo: isoDate(params.get("to")) });
+    const plan = await getProductionPlanWithBom(supabase, companyId, { requiredFrom: isoDate(params.get("from")), requiredTo: isoDate(params.get("to")), includeAwaitingApproval: params.get("unapproved") === "1" });
     return NextResponse.json({ ok: true, ...plan });
   } catch (error) {
     return workspaceAccessErrorResponse(error, "Production plan failed.");
