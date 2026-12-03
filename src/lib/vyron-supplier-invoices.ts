@@ -1,4 +1,5 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
+import { supplierCreditNoteRegisterRows } from "@/lib/vyron-supplier-credit-notes";
 import { readAllIn, readAllPages } from "@/lib/vyron-supabase-paging";
 import { assertSupplierInvoiceNotDuplicate, normaliseInvoiceNumber, supplierInvoiceLinkKey } from "@/lib/vyron-supplier-invoice-uniqueness";
 
@@ -103,7 +104,7 @@ export async function listSupplierInvoices(supabase: SupabaseClient, companyId: 
 
 /** A row of the supplier invoice register: an imported/captured invoice, or one approved in Supplier Invoice Intelligence. */
 export type SupplierInvoiceRegisterRow = SupplierInvoiceRow & {
-  origin: "register" | "document";
+  origin: "register" | "document" | "credit_note";
   /** Where the row opens. */
   href: string;
   /** A register invoice whose PDF was approved in Invoice Intelligence and linked to it (not a second invoice). */
@@ -192,12 +193,26 @@ export async function listSupplierInvoiceRegister(
     })),
   ];
 
+  // Posted supplier credit notes: negative documents (a reversal is its positive counter-entry), so the
+  // register — and the supplier reconciliation built on it — carries the supplier's credits.
+  for (const credit of await supplierCreditNoteRegisterRows(supabase, companyId)) {
+    rows.push({
+      ...credit,
+      file_name: null,
+      duplicate_risk: false,
+      matched_po_id: null,
+      origin: "credit_note" as const,
+    });
+  }
+
   const seen = new Map<string, number>();
   for (const row of rows) {
+    if (row.origin === "credit_note") continue;
     const key = invoiceKey(row);
     if (key) seen.set(key, (seen.get(key) || 0) + 1);
   }
   for (const row of rows) {
+    if (row.origin === "credit_note") continue;
     const key = invoiceKey(row);
     if (key && (seen.get(key) || 0) > 1) row.duplicate_risk = true;
   }

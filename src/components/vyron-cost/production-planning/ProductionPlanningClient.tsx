@@ -12,6 +12,7 @@ import ProductionScheduleSection from "@/components/vyron-cost/production-planni
 import type {
   ConsolidatedDemandRow,
   IngredientRequirementRow,
+  StockReliability,
 } from "@/lib/vyron-store-production-planning";
 import type { PlanRunsResult } from "@/lib/vyron-production-plan-runs";
 
@@ -22,6 +23,7 @@ export default function ProductionPlanningClient() {
   const { canCreate } = useManufacturingPermissions();
   const [demand, setDemand] = useState<ConsolidatedDemandRow[]>([]);
   const [ingredients, setIngredients] = useState<IngredientRequirementRow[]>([]);
+  const [reliability, setReliability] = useState<StockReliability | null>(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
@@ -53,6 +55,7 @@ export default function ProductionPlanningClient() {
       const rows = (data.demand || []) as ConsolidatedDemandRow[];
       setDemand(rows);
       setIngredients((data.ingredients || []) as IngredientRequirementRow[]);
+      setReliability((data.stockReliability || null) as StockReliability | null);
       setSelected(new Set(rows.filter(plannable).map((r) => r.product_id)));
       setApplied({ from, to, unapproved });
       const sources = unapproved ? "approved store orders and customer sales orders, including orders awaiting approval" : "approved store orders and customer sales orders";
@@ -254,7 +257,18 @@ export default function ProductionPlanningClient() {
                         <td className="px-4 py-3 text-right text-sm">{row.open_run_qty ?? 0}</td>
                         <td className="px-4 py-3 text-right text-sm font-bold">{row.planned_qty}</td>
                         <td className="px-4 py-3 text-right text-sm">
-                          {row.fg_on_hand === null || row.fg_on_hand === undefined ? <span className="text-[#94A3B8]">no stock record</span> : row.fg_on_hand}
+                          {row.fg_on_hand === null || row.fg_on_hand === undefined ? (
+                            <span className="text-[#94A3B8]">no stock record</span>
+                          ) : (
+                            <>
+                              {row.fg_on_hand}
+                              {reliability && !reliability.finishedGoods.verified ? (
+                                <span title={reliability.finishedGoods.reason ?? undefined} className="ml-1 rounded-full bg-amber-50 px-1.5 py-0.5 text-[9px] font-black uppercase text-amber-800">
+                                  unverified
+                                </span>
+                              ) : null}
+                            </>
+                          )}
                         </td>
                         <td className="px-4 py-3 text-right text-sm font-bold">{formatStoreOrderMoney(row.total_cost)}</td>
                         <td className="max-w-[22rem] px-4 py-3 text-xs">
@@ -283,6 +297,16 @@ export default function ProductionPlanningClient() {
           <p className="mt-2 text-xs text-[#64748B]">
             Planned Qty = Required Qty less what open production runs already hold. Finished-goods stock on hand is shown for your decision and is not deducted automatically. A product without a usable BOM cannot be planned; the reason is shown, as on the BOM Completeness report.
           </p>
+          {reliability && !reliability.finishedGoods.verified ? (
+            <p className="mt-2 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs font-bold text-amber-900">
+              Finished-goods on hand is unverified: {reliability.finishedGoods.reason}
+            </p>
+          ) : null}
+          {reliability && reliability.ingredients.uncounted > 0 ? (
+            <p className="mt-2 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs font-bold text-amber-900">
+              {reliability.ingredients.uncounted} of {reliability.ingredients.counted + reliability.ingredients.uncounted} ingredient stock figures below are unverified (no posted stock count in the last {reliability.ingredients.freshDays} days). Their shortages are what the records say, not what is on the shelf.
+            </p>
+          ) : null}
         </section>
 
         <section className={VYRON_MASTER.moduleDataSection}>
@@ -295,19 +319,20 @@ export default function ProductionPlanningClient() {
                   <th className="px-4 py-3 text-right">Required</th>
                   <th className="px-4 py-3 text-right">In Stock</th>
                   <th className="px-4 py-3 text-right">Shortfall</th>
+                  <th className="px-4 py-3 text-left">Stock basis</th>
                   <th className="px-4 py-3 text-left">Warning</th>
                 </tr>
               </thead>
               <tbody>
                 {loading ? (
                   <tr>
-                    <td colSpan={5} className="px-4 py-8 text-center text-sm font-semibold text-[#64748B]">
+                    <td colSpan={6} className="px-4 py-8 text-center text-sm font-semibold text-[#64748B]">
                       Loading ingredients…
                     </td>
                   </tr>
                 ) : ingredients.length === 0 ? (
                   <tr>
-                    <td colSpan={5} className="px-4 py-8 text-center text-sm font-semibold text-[#64748B]">
+                    <td colSpan={6} className="px-4 py-8 text-center text-sm font-semibold text-[#64748B]">
                       No BOM ingredient requirements found.
                     </td>
                   </tr>
@@ -322,6 +347,17 @@ export default function ProductionPlanningClient() {
                         {row.available_qty} {row.unit}
                       </td>
                       <td className="px-4 py-3 text-right text-sm">{row.shortfall} {row.unit}</td>
+                      <td className="px-4 py-3 text-xs">
+                        {!row.stock_item_id ? (
+                          <span className="font-bold text-[#94A3B8]">No stock record — 0 is not a count</span>
+                        ) : row.stock_verified ? (
+                          <span className="font-bold text-emerald-700">Counted {row.last_counted_at}</span>
+                        ) : (
+                          <span className="rounded-full bg-amber-50 px-2 py-0.5 font-black uppercase text-amber-800">
+                            {row.last_counted_at ? `Unverified · last counted ${row.last_counted_at}` : "Unverified · never counted"}
+                          </span>
+                        )}
+                      </td>
                       <td className="px-4 py-3">
                         {row.has_shortage ? (
                           <span className="rounded-full bg-[var(--vyron-warning-bg)] px-2.5 py-1 text-[10px] font-black uppercase tracking-wide text-[var(--vyron-warning-fg)]">

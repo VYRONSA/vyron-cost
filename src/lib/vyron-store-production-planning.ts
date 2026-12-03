@@ -81,6 +81,27 @@ export type IngredientRequirementRow = {
   shortfall: number;
   unit: string;
   has_shortage: boolean;
+  /** The stock item the figure comes from (null: no stock record — the 0 is not a measured quantity). */
+  stock_item_id?: string | null;
+  /** Date of the last POSTED stock count that included this item; null = never counted. */
+  last_counted_at?: string | null;
+  /** True only when the figure rests on a posted count within STOCK_COUNT_FRESH_DAYS. */
+  stock_verified?: boolean;
+};
+
+/** A stock figure counts as verified when a posted stock count included the item within this many days. */
+export const STOCK_COUNT_FRESH_DAYS = 90;
+
+export type StockReliability = {
+  finishedGoods: {
+    verified: boolean;
+    /** Customer invoices issued in the window, and how many of them deducted no finished-goods stock. */
+    invoicesChecked: number;
+    invoicesNotDeducted: number;
+    since: string;
+    reason: string | null;
+  };
+  ingredients: { counted: number; uncounted: number; freshDays: number };
 };
 
 export type StoreProductionRunLineRow = {
@@ -515,6 +536,8 @@ export async function enrichIngredientShortages(
 ): Promise<IngredientRequirementRow[]> {
   const byEntity = new Map<string, number>();
   const byName = new Map<string, number>();
+  const itemIdByEntity = new Map<string, string>();
+  const itemIdByName = new Map<string, string>();
   if (requirements.length) {
     for (let from = 0; ; from += 1000) {
       const { data, error } = await supabase
@@ -525,27 +548,125 @@ export async function enrichIngredientShortages(
         .range(from, from + 999);
       if (error) throw new Error(`vyron_cost_stock_items: ${error.message}`);
       for (const item of data || []) {
-        if (item.entity_id) byEntity.set(String(item.entity_id), Number(item.qty_on_hand || 0));
+        if (item.entity_id) {
+          byEntity.set(String(item.entity_id), Number(item.qty_on_hand || 0));
+          itemIdByEntity.set(String(item.entity_id), String(item.id));
+        }
         const type = String(item.entity_type || "").toLowerCase();
         const name = String(item.description || "").trim().toLowerCase();
         if (name && (type === "ingredient" || type === "packaging") && !byName.has(name)) {
           byName.set(name, Number(item.qty_on_hand || 0));
+          itemIdByName.set(name, String(item.id));
         }
       }
       if (!data || data.length < 1000) break;
     }
   }
+  const lastCounted = requirements.length ? await loadLastPostedCountDates(supabase, companyId, [...itemIdByEntity.values(), ...itemIdByName.values()]) : new Map<string, string>();
+  const freshFrom = new Date(Date.now() - STOCK_COUNT_FRESH_DAYS * 86_400_000).toISOString().slice(0, 10);
   return requirements.map((row) => {
     const byId = row.ingredient_id ? byEntity.get(row.ingredient_id) : undefined;
     const available = byId ?? byName.get(row.ingredient_name.trim().toLowerCase()) ?? 0;
+    const stockItemId = (row.ingredient_id ? itemIdByEntity.get(row.ingredient_id) : undefined) ?? itemIdByName.get(row.ingredient_name.trim().toLowerCase()) ?? null;
+    const counted = stockItemId ? lastCounted.get(stockItemId) ?? null : null;
     const shortfall = round4(Math.max(0, row.required_qty - available));
     return {
       ...row,
       available_qty: round4(available),
       shortfall,
       has_shortage: shortfall > 0.0001,
+      stock_item_id: stockItemId,
+      last_counted_at: counted,
+      stock_verified: Boolean(counted && counted >= freshFrom),
     };
   });
+}
+
+/** Latest count date per stock item over POSTED stock counts (a zero-variance count writes no ledger row, so the count lines are the evidence). */
+async function loadLastPostedCountDates(supabase: SupabaseClient, companyId: string, stockItemIds: string[]) {
+  const out = new Map<string, string>();
+  if (!stockItemIds.length) return out;
+  const counts: Array<{ id: string; count_date: string | null; posted_at: string | null }> = [];
+  for (let from = 0; ; from += 1000) {
+    const { data, error } = await supabase
+      .from("vyron_cost_stock_counts")
+      .select("id, count_date, posted_at")
+      .eq("company_id", companyId)
+      .eq("status", "Posted")
+      .order("id", { ascending: true })
+      .range(from, from + 999);
+    if (error) return out; // no count evidence readable: every figure stays unverified
+    counts.push(...((data || []) as typeof counts));
+    if (!data || data.length < 1000) break;
+  }
+  if (!counts.length) return out;
+  const dateById = new Map(counts.map((c) => [c.id, String(c.count_date || c.posted_at || "").slice(0, 10)]));
+  const wanted = new Set(stockItemIds);
+  const ids = counts.map((c) => c.id);
+  for (let i = 0; i < ids.length; i += 100) {
+    for (let from = 0; ; from += 1000) {
+      const { data, error } = await supabase
+        .from("vyron_cost_stock_count_lines")
+        .select("stock_count_id, stock_item_id")
+        .in("stock_count_id", ids.slice(i, i + 100))
+        .order("id", { ascending: true })
+        .range(from, from + 999);
+      if (error) return out;
+      for (const line of (data || []) as Array<{ stock_count_id: string; stock_item_id: string | null }>) {
+        if (!line.stock_item_id || !wanted.has(line.stock_item_id)) continue;
+        const d = dateById.get(line.stock_count_id) || "";
+        if (d && d > (out.get(line.stock_item_id) || "")) out.set(line.stock_item_id, d);
+      }
+      if (!data || data.length < 1000) break;
+    }
+  }
+  return out;
+}
+
+/**
+ * Whether finished-goods on hand can be relied on. It is reduced only when a
+ * customer invoice posts stock; when issued invoices did not, the figure only
+ * ever rises with production and is unverified. Measured, never assumed.
+ */
+export async function loadStockReliability(supabase: SupabaseClient, companyId: string, ingredients: IngredientRequirementRow[]): Promise<StockReliability> {
+  const since = new Date(Date.now() - 90 * 86_400_000).toISOString().slice(0, 10);
+  let checked = 0;
+  let notDeducted = 0;
+  for (let from = 0; ; from += 1000) {
+    const { data, error } = await supabase
+      .from("vyron_customer_invoices")
+      .select("id, status, stock_posted, invoice_date")
+      .eq("company_id", companyId)
+      .gte("invoice_date", since)
+      .order("id", { ascending: true })
+      .range(from, from + 999);
+    if (error) break;
+    for (const inv of (data || []) as Array<{ status: string | null; stock_posted: boolean | null }>) {
+      if (!["Approved", "Sent", "Paid", "Posted"].includes(String(inv.status))) continue;
+      checked++;
+      if (!inv.stock_posted) notDeducted++;
+    }
+    if (!data || data.length < 1000) break;
+  }
+  const verified = checked > 0 && notDeducted === 0;
+  return {
+    finishedGoods: {
+      verified,
+      invoicesChecked: checked,
+      invoicesNotDeducted: notDeducted,
+      since,
+      reason: verified
+        ? null
+        : checked === 0
+          ? `No customer invoice since ${since}: finished-goods on hand has not been tested against sales.`
+          : `${notDeducted} of ${checked} customer invoices since ${since} did not deduct finished-goods stock, so finished-goods on hand is not reduced by sales. Treat it as unverified until invoices post stock or a stock count is posted.`,
+    },
+    ingredients: {
+      counted: ingredients.filter((r) => r.stock_verified).length,
+      uncounted: ingredients.filter((r) => !r.stock_verified).length,
+      freshDays: STOCK_COUNT_FRESH_DAYS,
+    },
+  };
 }
 
 export async function getProductionPlanWithBom(
@@ -566,7 +687,8 @@ export async function getProductionPlanWithBom(
     productBom
   );
   const ingredients = await enrichIngredientShortages(supabase, companyId, ingredientBase);
-  return { demand, ingredients };
+  const stockReliability = await loadStockReliability(supabase, companyId, ingredients);
+  return { demand, ingredients, stockReliability };
 }
 
 export type StoreProductionRunSummary = StoreProductionRunRow & {

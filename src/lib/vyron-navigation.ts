@@ -62,6 +62,7 @@ export const vyronNavSections: VyronNavSection[] = [
       { label: "Supplier Invoices", icon: ReceiptText, href: "/supplier-invoices" },
       { label: "Duplicate Invoices", icon: ReceiptText, href: "/supplier-invoices/duplicates" },
       { label: "Supplier Reconciliation", icon: FileSearch, href: "/supplier-invoices/reconciliation" },
+      { label: "Supplier Credit Notes", icon: ReceiptText, href: "/supplier-invoices/credit-notes" },
       { label: "Supplier Invoice Import / Document Intelligence", icon: FileSearch, href: "/document-intelligence" },
       { label: "Email Invoice Inbox", icon: Upload, href: "/email-invoice-inbox" },
     ],

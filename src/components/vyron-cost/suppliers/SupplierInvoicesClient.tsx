@@ -22,7 +22,7 @@ type SupplierInvoice = {
   vat: number | null;
   total: number | null;
   /** "document": approved in Supplier Invoice Intelligence — opens the document, changed only through its workflow. */
-  origin?: "register" | "document";
+  origin?: "register" | "document" | "credit_note";
   href?: string;
   /** The approved Invoice Intelligence PDF linked to this register invoice (one invoice, not a duplicate). */
   linked_document_href?: string | null;
@@ -446,7 +446,7 @@ export default function SupplierInvoicesClient() {
                       >
                         Open
                       </Link>
-                      {canDelete && invoice.origin !== "document" ? (
+                      {canDelete && (invoice.origin ?? "register") === "register" ? (
                         <button
                           onClick={() => void removeInvoice(invoice)}
                           disabled={busyId === invoice.id}

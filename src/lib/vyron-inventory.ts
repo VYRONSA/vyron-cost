@@ -18,7 +18,11 @@ export type LedgerMovementType =
   | "Cost Update"
   | "Customer Sale"
   | "Customer Sale Reversal"
-  | "Production Reversal";
+  | "Production Reversal"
+  | "Supplier Credit Return"
+  | "Supplier Credit Return Reversal"
+  | "Supplier Credit Write-off"
+  | "Supplier Credit Write-off Reversal";
 
 export type StockItemRow = {
   id: string;

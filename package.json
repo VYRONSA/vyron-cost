@@ -127,7 +127,9 @@
     "test:production-actual-output-qa": "node scripts/test-production-actual-output-qa.mjs",
     "test:document-numbering-pg": "node scripts/test-document-numbering-pg.mjs",
     "docs:whatsapp-guide": "node scripts/docs/build-whatsapp-guide.mjs",
-    "test:sprint-premigration-qa": "node scripts/test-sprint-premigration-qa.mjs"
+    "test:sprint-premigration-qa": "node scripts/test-sprint-premigration-qa.mjs",
+    "test:supplier-credit-notes-qa": "node scripts/test-supplier-credit-notes-qa.mjs",
+    "test:planning-stock-reliability": "node scripts/test-planning-stock-reliability.mjs"
   },
   "dependencies": {
     "@napi-rs/canvas": "^1.0.0",

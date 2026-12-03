@@ -99,6 +99,8 @@ export const PERMISSION_GROUPS: PermissionGroup[] = [
     permissions: [
       { key: "supplier_invoices.override", label: "Override invoice approval policy" },
       { key: "supplier_invoices.rollback_cost", label: "Roll back invoice cost updates" },
+      { key: "supplier_credit_notes.post", label: "Post supplier credit notes (returns to stock and write-offs)" },
+      { key: "supplier_credit_notes.reverse", label: "Reverse posted supplier credit notes" },
     ],
   },
   {
@@ -234,6 +236,8 @@ const ROLE_DEFAULTS: Record<WorkspaceUserRole, Record<string, boolean>> = {
     "boms.cost_override": true,
     "boms.completeness_override": true,
     "supplier_invoices.rollback_cost": true,
+    "supplier_credit_notes.post": true,
+    "supplier_credit_notes.reverse": true,
     "approvals.decide": true,
     "recovery.manage": true,
     "inventory.counts.approve": true,
@@ -258,6 +262,8 @@ const ROLE_DEFAULTS: Record<WorkspaceUserRole, Record<string, boolean>> = {
     "boms.cost_override": true,
     "boms.completeness_override": true,
     "supplier_invoices.rollback_cost": true,
+    "supplier_credit_notes.post": true,
+    "supplier_credit_notes.reverse": true,
     "approvals.decide": true,
     "recovery.manage": true,
     "inventory.counts.approve": true,
