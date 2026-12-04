@@ -130,6 +130,8 @@ try {
   check("no accounts configured: posting is blocked and both accounts are named", noSettings.accounting.verified === false && noSettings.blockers.some((b) => /Posting is disabled until the accounting settings are configured/.test(b) && /Inventory asset account/.test(b) && /write-off \/ adjustment account/.test(b)), noSettings.blockers.join(" | "));
   const noSettingsPost = await rejects(cn.postSupplierCreditNote(sb, C, mixed.creditNote.id, { confirmedTotal: 1656, returnVerified: true }, POSTER));
   check("posting without accounts is refused (422); stock unchanged; still Draft", noSettingsPost?.status === 422 && Number((await stockOf(cheese.id)).qty_on_hand) === before.cheese && (await gateStatus()) === "Draft", noSettingsPost?.message);
+  const dbGate = await sb.from("vyron_supplier_credit_notes").update({ status: "Posting" }).eq("id", mixed.creditNote.id).select("id");
+  check("database gate: a direct Draft → Posting update is refused without accounts (any app version)", dbGate.error?.code === "23514" && /Posting is disabled until the accounting settings/.test(dbGate.error?.message || "") && (await gateStatus()) === "Draft", JSON.stringify(dbGate.error));
   const acct = async (company, code, name, type) =>
     (await must(sb.from("vyron_financial_accounts").insert({ workspace_id: `qa-${company}`, company_id: company, external_account_id: randomUUID(), account_code: code, account_name: name, account_type: type }).select("id")))[0].id;
   const inventoryAcct = await acct(C, "630", "Inventory", "CURRASSET");
@@ -143,6 +145,8 @@ try {
   check("write-off account pointing at another company's account: blocked as not in this company's chart", foreignSettings.accounting.configured === true && foreignSettings.accounting.verified === false && foreignSettings.blockers.some((b) => /not in this company's chart of accounts/.test(b)), foreignSettings.blockers.join(" | "));
   const foreignPost = await rejects(cn.postSupplierCreditNote(sb, C, mixed.creditNote.id, { confirmedTotal: 1656, returnVerified: true }, POSTER));
   check("posting with an unverified account is refused (422); still Draft", foreignPost?.status === 422 && (await gateStatus()) === "Draft");
+  const dbGateForeign = await sb.from("vyron_supplier_credit_notes").update({ status: "Posting" }).eq("id", mixed.creditNote.id).select("id");
+  check("database gate: another company's account is refused too", dbGateForeign.error?.code === "23514" && /stock write-off/.test(dbGateForeign.error?.message || "") && (await gateStatus()) === "Draft", JSON.stringify(dbGateForeign.error));
   await must(sb.from("vyron_company_financial_settings").update({ default_stock_adjustment_account_id: writeOffAcct }).eq("company_id", C));
   const okSettings = await cn.previewSupplierCreditNotePosting(sb, C, mixed.creditNote.id);
   check("both accounts configured and found in the chart: accounting verified, no accounting blocker", okSettings.accounting.verified === true && okSettings.accounting.postingBlockers.length === 0 && okSettings.accounting.inventoryAccount?.code === "630" && okSettings.accounting.writeOffAccount?.code === "455", okSettings.blockers.join(" | "));
