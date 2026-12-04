@@ -534,6 +534,10 @@ function summariseLines(lines: CreditNoteLineRow[]) {
 
 export type AccountingCheck = {
   configured: boolean;
+  /** Both configured accounts exist in this company's chart of accounts. Posting requires it. */
+  verified: boolean;
+  /** Why posting is held back for accounting reasons (empty when verified). */
+  postingBlockers: string[];
   inventoryAccount: { id: string; code: string | null; name: string | null } | null;
   writeOffAccount: { id: string; code: string | null; name: string | null } | null;
   missing: string[];
@@ -562,8 +566,21 @@ export async function readCreditNoteAccounting(supabase: SupabaseClient, company
   const missing: string[] = [];
   if (!ids.inventory) missing.push("Inventory asset account (Settings → Financial mapping → default inventory asset account)");
   if (!ids.writeOff) missing.push("Stock write-off / adjustment account (Settings → Financial mapping → default stock adjustment account)");
+  // Posting is held back until both accounts are configured AND each one is found in this company's
+  // chart of accounts: a configured id that resolves to nothing is not a verified account.
+  const postingBlockers: string[] = [];
+  if (missing.length) {
+    postingBlockers.push(`Posting is disabled until the accounting settings are configured: ${missing.join("; ")}.`);
+  }
+  for (const [label, id] of [["inventory asset", ids.inventory], ["stock write-off / adjustment", ids.writeOff]] as const) {
+    if (id && !accounts.has(id)) {
+      postingBlockers.push(`Posting is disabled: the configured ${label} account (${id}) is not in this company's chart of accounts.`);
+    }
+  }
   return {
     configured: missing.length === 0,
+    verified: postingBlockers.length === 0,
+    postingBlockers,
     inventoryAccount: resolve(ids.inventory),
     writeOffAccount: resolve(ids.writeOff),
     missing,
@@ -639,6 +656,7 @@ export async function previewSupplierCreditNotePosting(supabase: SupabaseClient,
 
   const summary = summariseLines(lines);
   const accounting = await readCreditNoteAccounting(supabase, companyId);
+  blockers.push(...accounting.postingBlockers);
   return {
     creditNote,
     lines: lines.map((l) => {

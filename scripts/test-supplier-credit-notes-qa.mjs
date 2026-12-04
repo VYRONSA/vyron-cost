@@ -124,6 +124,29 @@ try {
   const noReason = await rejects(cn.createSupplierCreditNote(sb, C, base("QA-CN-NOREASON", [L(chicken, 1, 80, "write_off", "  ")]), ACTOR));
   check("write-off without a reason refused", /needs a reason/.test(noReason?.message || ""), noReason?.message);
 
+  console.log("0 · Posting is disabled until the accounting settings are configured and verified");
+  const gateStatus = async () => (await must(sb.from("vyron_supplier_credit_notes").select("status").eq("id", mixed.creditNote.id)))[0].status;
+  const noSettings = await cn.previewSupplierCreditNotePosting(sb, C, mixed.creditNote.id);
+  check("no accounts configured: posting is blocked and both accounts are named", noSettings.accounting.verified === false && noSettings.blockers.some((b) => /Posting is disabled until the accounting settings are configured/.test(b) && /Inventory asset account/.test(b) && /write-off \/ adjustment account/.test(b)), noSettings.blockers.join(" | "));
+  const noSettingsPost = await rejects(cn.postSupplierCreditNote(sb, C, mixed.creditNote.id, { confirmedTotal: 1656, returnVerified: true }, POSTER));
+  check("posting without accounts is refused (422); stock unchanged; still Draft", noSettingsPost?.status === 422 && Number((await stockOf(cheese.id)).qty_on_hand) === before.cheese && (await gateStatus()) === "Draft", noSettingsPost?.message);
+  const acct = async (company, code, name, type) =>
+    (await must(sb.from("vyron_financial_accounts").insert({ workspace_id: `qa-${company}`, company_id: company, external_account_id: randomUUID(), account_code: code, account_name: name, account_type: type }).select("id")))[0].id;
+  const inventoryAcct = await acct(C, "630", "Inventory", "CURRASSET");
+  const writeOffAcct = await acct(C, "455", "Stock Write-off", "EXPENSE");
+  const foreignAcct = await acct(C2, "999", "Another company's account", "EXPENSE");
+  await must(sb.from("vyron_company_financial_settings").insert({ workspace_id: `qa-${C}`, company_id: C, default_inventory_asset_account_id: inventoryAcct }));
+  const halfSettings = await cn.previewSupplierCreditNotePosting(sb, C, mixed.creditNote.id);
+  check("only the inventory account configured: still blocked, write-off account named", halfSettings.accounting.verified === false && halfSettings.blockers.some((b) => /write-off \/ adjustment account/.test(b)) && !halfSettings.blockers.some((b) => /Inventory asset account \(/.test(b)), halfSettings.blockers.join(" | "));
+  await must(sb.from("vyron_company_financial_settings").update({ default_stock_adjustment_account_id: foreignAcct }).eq("company_id", C));
+  const foreignSettings = await cn.previewSupplierCreditNotePosting(sb, C, mixed.creditNote.id);
+  check("write-off account pointing at another company's account: blocked as not in this company's chart", foreignSettings.accounting.configured === true && foreignSettings.accounting.verified === false && foreignSettings.blockers.some((b) => /not in this company's chart of accounts/.test(b)), foreignSettings.blockers.join(" | "));
+  const foreignPost = await rejects(cn.postSupplierCreditNote(sb, C, mixed.creditNote.id, { confirmedTotal: 1656, returnVerified: true }, POSTER));
+  check("posting with an unverified account is refused (422); still Draft", foreignPost?.status === 422 && (await gateStatus()) === "Draft");
+  await must(sb.from("vyron_company_financial_settings").update({ default_stock_adjustment_account_id: writeOffAcct }).eq("company_id", C));
+  const okSettings = await cn.previewSupplierCreditNotePosting(sb, C, mixed.creditNote.id);
+  check("both accounts configured and found in the chart: accounting verified, no accounting blocker", okSettings.accounting.verified === true && okSettings.accounting.postingBlockers.length === 0 && okSettings.accounting.inventoryAccount?.code === "630" && okSettings.accounting.writeOffAccount?.code === "455", okSettings.blockers.join(" | "));
+
   console.log("3 · Mixed credit note: cheese returned, chicken written off, packaging returned");
   const preview = await cn.previewSupplierCreditNotePosting(sb, C, mixed.creditNote.id);
   check("confirmation: supplier, number, original invoice", preview.creditNote.supplier_name === supplier.supplier_name && preview.creditNote.credit_note_number === "QA-CN-MIXED" && preview.creditNote.original_invoice_number === "QA-INV-100");
@@ -267,7 +290,7 @@ try {
     return near(ls.reduce((s, l) => s + Number(l.line_excl), 0), h.subtotal) && near(ls.reduce((s, l) => s + Number(l.line_vat), 0), h.vat) && near(Number(h.subtotal) + Number(h.vat), h.total);
   }));
   check("line VAT = excl × 15%", all.every((l) => near(Number(l.line_vat), Math.round(Number(l.line_excl) * Number(l.vat_rate)) / 100)));
-  check("no accounts configured: posting records what is missing, invents none", posted.creditNote.accounting_snapshot.configured === false && posted.creditNote.accounting_snapshot.missing.length === 2 && posted.creditNote.accounting_snapshot.write_off_account === null);
+  check("posted note records the verified accounts it was posted under (no account invented)", posted.creditNote.accounting_snapshot.configured === true && posted.creditNote.accounting_snapshot.missing.length === 0 && posted.creditNote.accounting_snapshot.inventory_account?.code === "630" && posted.creditNote.accounting_snapshot.write_off_account?.code === "455");
 
   console.log("12 · Audit history");
   const ev = reversed.events.map((e) => e.event);
@@ -293,7 +316,7 @@ try {
   } catch {
     console.log("  (note: could not remove posted QA credit notes; company", C, "left in the local QA database)");
   }
-  for (const t of ["vyron_cost_stock_ledger", "vyron_cost_supplier_invoices", "vyron_cost_stock_items", "vyron_cost_suppliers", "vyron_stock_alerts", "vyron_inventory_audit_log"]) {
+  for (const t of ["vyron_company_financial_settings", "vyron_financial_accounts", "vyron_cost_stock_ledger", "vyron_cost_supplier_invoices", "vyron_cost_stock_items", "vyron_cost_suppliers", "vyron_stock_alerts", "vyron_inventory_audit_log"]) {
     await sb.from(t).delete().in("company_id", [C, C2]);
   }
   await sb.from("vyron_cost_companies").delete().in("id", [C, C2]);
