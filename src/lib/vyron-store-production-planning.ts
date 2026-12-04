@@ -880,20 +880,24 @@ export async function getProductionPlanningStats(
     demand.reduce((sum, row) => sum + row.required_qty, 0)
   );
 
-  const [{ count: productionRunsOpen }, plan] = await Promise.all([
+  // Open runs are manufacturing production runs — what the Production Plan creates and the
+  // Production Runs page lists — in the same statuses planning nets against demand. The retired
+  // store production runs are not production that can still be completed, so they are not counted.
+  const [{ count: productionRunsOpen, error: runsError }, plan] = await Promise.all([
     supabase
-      .from("vyron_cost_store_production_runs")
+      .from("vyron_cost_production_runs")
       .select("id", { count: "exact", head: true })
       .eq("company_id", companyId)
-      .in("status", ["Draft", "Planned", "Released"]),
+      .in("status", [...OPEN_PRODUCTION_RUN_STATUSES]),
     getProductionPlanWithBom(supabase, companyId),
   ]);
+  if (runsError) throw new Error(`vyron_cost_production_runs: ${runsError.message}`);
 
   const rawMaterialShortages = plan.ingredients.filter((row) => row.has_shortage).length;
 
   return {
     productionRequiredToday,
-    productionRunsOpen: productionRunsOpen || 0,
+    productionRunsOpen: productionRunsOpen ?? 0,
     rawMaterialShortages,
   };
 }

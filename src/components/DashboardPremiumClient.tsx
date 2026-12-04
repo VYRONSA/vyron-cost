@@ -479,7 +479,7 @@ export default function DashboardPremiumClient({
             <VyronMetricCard
               label="Production Required Today"
               value={String(productionOps.productionRequiredToday)}
-              note="Units from store demand"
+              note="Units from approved store and customer orders"
               href="/production-planning"
               tone={productionOps.productionRequiredToday > 0 ? "warning" : "default"}
               icon={<Factory size={18} />}
@@ -487,7 +487,7 @@ export default function DashboardPremiumClient({
             <VyronMetricCard
               label="Production Runs Open"
               value={String(productionOps.productionRunsOpen)}
-              note="Draft, planned, released"
+              note="Planned, approved, in production"
               href="/production-runs"
               tone={productionOps.productionRunsOpen > 0 ? "healthy" : "default"}
               icon={<Package size={18} />}

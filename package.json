@@ -129,7 +129,8 @@
     "docs:whatsapp-guide": "node scripts/docs/build-whatsapp-guide.mjs",
     "test:sprint-premigration-qa": "node scripts/test-sprint-premigration-qa.mjs",
     "test:supplier-credit-notes-qa": "node scripts/test-supplier-credit-notes-qa.mjs",
-    "test:planning-stock-reliability": "node scripts/test-planning-stock-reliability.mjs"
+    "test:planning-stock-reliability": "node scripts/test-planning-stock-reliability.mjs",
+    "test:planning-to-control-e2e-qa": "node scripts/test-planning-to-control-e2e-qa.mjs"
   },
   "dependencies": {
     "@napi-rs/canvas": "^1.0.0",
